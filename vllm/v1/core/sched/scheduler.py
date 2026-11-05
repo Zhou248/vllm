@@ -578,6 +578,12 @@ class Scheduler(SchedulerInterface):
     def sawtooth_can_schedule(self, request: Request) -> bool:
         if not request.num_in_flight_tokens:
             return True
+        # Verification can shorten the prior interval. Do not admit a sampled
+        # successor until its accepted length has reached the scheduler.
+        if self.num_spec_tokens and not (
+            self.sawtooth_request_ledger.can_overlap_prefill(request.request_id)
+        ):
+            return False
         if self.sawtooth_defer_dependent_decode and self._sawtooth_is_decode(
             request, 1
         ):
@@ -635,7 +641,10 @@ class Scheduler(SchedulerInterface):
         prefill_len = self._sawtooth_prefill_lens.get(
             request.request_id, request.num_prompt_tokens
         )
-        return num_tokens == 1 and request.num_computed_tokens >= prefill_len
+        return (
+            0 < num_tokens <= 1 + self.num_spec_tokens
+            and request.num_computed_tokens >= prefill_len
+        )
 
     def sawtooth_has_decode_candidate(self) -> bool:
         """Read-only hint for the next schedule call, never allocate or promote."""
@@ -661,7 +670,8 @@ class Scheduler(SchedulerInterface):
             ):
                 for queue in (self.waiting, self.skipped_waiting):
                     if any(
-                        request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+                        request.status
+                        in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
                         and not request.num_in_flight_tokens
                         and not (
                             request.num_stale_output_tokens > 0
@@ -999,7 +1009,10 @@ class Scheduler(SchedulerInterface):
                 request, request.num_computed_tokens, num_new_tokens
             )
             num_new_tokens = self._sawtooth_split_tail_tokens(
-                request, request.num_computed_tokens, num_new_tokens, num_scheduled_tokens
+                request,
+                request.num_computed_tokens,
+                num_new_tokens,
+                num_scheduled_tokens,
             )
 
             if num_new_tokens == 0:
@@ -1440,7 +1453,10 @@ class Scheduler(SchedulerInterface):
                         request, num_computed_tokens, num_new_tokens
                     )
                     num_new_tokens = self._sawtooth_split_tail_tokens(
-                        request, num_computed_tokens, num_new_tokens, num_scheduled_tokens
+                        request,
+                        num_computed_tokens,
+                        num_new_tokens,
+                        num_scheduled_tokens,
                     )
 
                     if num_new_tokens == 0:
@@ -1870,6 +1886,9 @@ class Scheduler(SchedulerInterface):
                     >= self.requests[rid].num_tokens
                     + self.requests[rid].num_output_placeholders,
                     split_tail=self._sawtooth_tail_candidates.get(rid, False),
+                    num_speculative_tokens=len(
+                        scheduler_output.scheduled_spec_decode_tokens.get(rid, ())
+                    ),
                 )
                 for rid, count in num_scheduled_tokens.items()
             }
@@ -2315,10 +2334,11 @@ class Scheduler(SchedulerInterface):
                         if request.num_in_flight_tokens == 0:
                             self._free_request(request)
                         continue
-                    self.kv_cache_manager.cache_blocks(
-                        request,
-                        scheduler_output.sawtooth_token_ends[req_id],
-                    )
+                    if not self.num_spec_tokens:
+                        self.kv_cache_manager.cache_blocks(
+                            request,
+                            scheduler_output.sawtooth_token_ends[req_id],
+                        )
                 # Drain any stale share (see _preempt_request) in lockstep.
                 if request.num_stale_output_tokens > 0:
                     output_is_stale = True
@@ -2365,6 +2385,11 @@ class Scheduler(SchedulerInterface):
                         request.num_computed_tokens -= num_rejected
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
+                    if self.sawtooth_enabled:
+                        self.sawtooth_request_ledger.reject(
+                            scheduler_output.sawtooth_request_steps[req_id],
+                            num_rejected,
+                        )
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
                     num_draft_tokens=num_draft_tokens,
@@ -2386,6 +2411,15 @@ class Scheduler(SchedulerInterface):
                         num_accepted=num_accepted,
                         detailed=self.spec_decode_metrics_level == "detailed",
                     )
+
+            if self.sawtooth_enabled and self.num_spec_tokens:
+                self.kv_cache_manager.cache_blocks(
+                    request,
+                    min(
+                        self.sawtooth_request_ledger.requests[req_id].completed_end,
+                        request.num_tokens,
+                    ),
+                )
 
             # Free encoder inputs only after the step has actually executed.
             if request.has_encoder_inputs:

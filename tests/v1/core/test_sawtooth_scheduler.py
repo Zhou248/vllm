@@ -695,3 +695,48 @@ def test_sliding_window_does_not_drop_blocks_used_by_either_live_step():
     assert table()[0].is_null  # now below the oldest live step's window
     assert request.num_in_flight_tokens == 32
     assert request.num_preemptions == 0
+
+
+def test_speculative_request_waits_for_acceptance_while_other_requests_can_run():
+    sched = scheduler()
+    sched.num_spec_tokens = 7
+    sched.sawtooth_allow_early_admission = True
+    request, independent = create_requests(2, num_tokens=32, max_tokens=64)
+    ledger = sched.sawtooth_request_ledger
+    step = ledger.admit(request.request_id, 32, 8, True, num_speculative_tokens=7)
+    ledger.mark_tail_enqueued(step)
+    request.num_in_flight_tokens = 8
+    assert not sched.sawtooth_can_schedule(request)
+    assert sched.sawtooth_can_schedule(independent)
+    ledger.settle(step, 0)
+    ledger.reject(step, 5)
+    request.num_in_flight_tokens = 0
+    assert sched.sawtooth_can_schedule(request)
+    assert (
+        ledger.admit(
+            request.request_id, 35, 8, True, num_speculative_tokens=7
+        ).token_start
+        == 35
+    )
+
+
+@pytest.mark.parametrize("accepted", [0, 3, 7])
+def test_speculative_cache_does_not_publish_tokens_before_hashes_exist(accepted):
+    sched = scheduler()
+    sched.num_spec_tokens = 7
+    (request,) = create_requests(1, num_tokens=30, max_tokens=64)
+    sched.add_request(request)
+    prefill = sched.schedule()
+    sched.update_from_output(prefill, result(prefill))
+    request.spec_token_ids = [-1] * 7
+    decode = sched.schedule()
+    assert decode.scheduled_spec_decode_tokens[request.request_id] == [-1] * 7
+    output = result(decode)
+    output.sampled_token_ids = [[7] * (accepted + 1)]
+    sched.update_from_output(decode, output)
+    assert request.num_computed_tokens == 31 + accepted
+    assert (
+        sched.sawtooth_request_ledger.requests[request.request_id].completed_end
+        == 31 + accepted
+    )
+    assert request.num_output_placeholders == 0

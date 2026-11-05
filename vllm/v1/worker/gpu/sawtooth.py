@@ -130,16 +130,9 @@ class KeyedPPHandler:
             if step.key not in self.admitted_steps:
                 raise RuntimeError("Sawtooth group has no admitted input version")
             previous = self.group_steps.get((rid, round_id))
-            if (
-                (step.predecessor is None and previous is not None)
-                or (
-                    step.predecessor is not None
-                    and (
-                        previous is None
-                        or previous.key != step.predecessor
-                        or previous.token_end != step.token_start
-                    )
-                )
+            if (step.predecessor is None and previous is not None) or (
+                step.predecessor is not None
+                and (previous is None or not step.follows(previous))
             ):
                 raise RuntimeError("Missing exact sawtooth group predecessor")
 
