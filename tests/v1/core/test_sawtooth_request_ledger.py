@@ -86,6 +86,37 @@ def test_wrong_or_repeated_tail_identity_is_rejected():
         ledger.mark_tail_enqueued(step)
 
 
+@pytest.mark.parametrize("rejected", [0, 3, 7])
+def test_speculative_settlement_reclaims_only_rejected_suffix(rejected):
+    ledger = SawtoothRequestLedger()
+    step = ledger.admit("r", 100, 8, True, num_speculative_tokens=7)
+    ledger.mark_tail_enqueued(step)
+    ledger.settle(step, 0)
+    ledger.reject(step, rejected)
+    following = ledger.admit("r", 108 - rejected, 8, True, num_speculative_tokens=7)
+    assert following.follows(step)
+    assert ledger.requests["r"].completed_end == 108 - rejected
+
+
+def test_speculative_rollback_cannot_invalidate_an_admitted_successor():
+    ledger = SawtoothRequestLedger()
+    step = ledger.admit("r", 100, 8, True, num_speculative_tokens=7)
+    ledger.mark_tail_enqueued(step)
+    ledger.admit("r", 108, 1, True)
+    ledger.settle(step, 1)
+    with pytest.raises(RuntimeError, match="Unsafe"):
+        ledger.reject(step, 1)
+
+
+@pytest.mark.parametrize("rejected", [-1, 8])
+def test_speculative_rollback_rejects_out_of_range_count(rejected):
+    ledger = SawtoothRequestLedger()
+    step = ledger.admit("r", 100, 8, True, num_speculative_tokens=7)
+    ledger.settle(step, 0)
+    with pytest.raises(RuntimeError, match="Unsafe"):
+        ledger.reject(step, rejected)
+
+
 def test_final_prefill_admission_credit_requires_a_live_submitted_head():
     ledger = SawtoothRequestLedger()
     ledger.allow_prefill_overlap = True

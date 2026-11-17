@@ -220,8 +220,28 @@ def validate_sawtooth_capabilities(
     unsupported = []
     if not getattr(vllm_config, "use_v2_model_runner", True):
         unsupported.append("Model Runner V1 (set VLLM_USE_V2_MODEL_RUNNER=1)")
-    if getattr(vllm_config, "speculative_config", None) is not None:
-        unsupported.append("speculative decoding")
+    spec = getattr(vllm_config, "speculative_config", None)
+    if spec is not None:
+        model = getattr(vllm_config, "model_config", None)
+        architectures = getattr(getattr(model, "hf_config", None), "architectures", ())
+        config = SawtoothConfig.from_vllm_config(vllm_config)
+        if getattr(spec, "method", None) != "dspark":
+            unsupported.append("speculative decoding other than DSpark")
+        if "DeepseekV4ForCausalLM" not in architectures:
+            unsupported.append("DSpark without the DeepSeek V4 stage adapter")
+        if (
+            vllm_config.parallel_config.pipeline_parallel_size != 2
+            or config.virtual_size != 2
+        ):
+            unsupported.append("DSpark outside PP2 / virtual_size=2")
+        if not getattr(
+            getattr(vllm_config, "scheduler_config", None), "async_scheduling", False
+        ):
+            unsupported.append("DSpark without async scheduling")
+        if not getattr(spec, "enforce_eager", False):
+            unsupported.append("DSpark draft graph capture (set enforce_eager=true)")
+        if getattr(spec, "enable_adaptive_verification", False):
+            unsupported.append("DSpark adaptive verification")
     parallel = vllm_config.parallel_config
     for field, label in (
         ("data_parallel_size", "data parallelism"),
@@ -231,11 +251,11 @@ def validate_sawtooth_capabilities(
             unsupported.append(label)
     if getattr(parallel, "prefill_context_parallel_size", 1) > 1:
         if (
-            parallel.prefill_context_parallel_size != 4
+            parallel.prefill_context_parallel_size not in (4, 8)
             or parallel.tensor_parallel_size != 1
             or parallel.pipeline_parallel_size != 2
         ):
-            unsupported.append("PCP outside PP2/PCP4/TP1")
+            unsupported.append("PCP outside PP2/PCP4-or-8/TP1")
     if getattr(parallel, "enable_dbo", False):
         unsupported.append("DBO")
     for field, label in (
