@@ -280,3 +280,24 @@ def test_no_sample_row_can_advance_while_a_peer_row_still_needs_tokens(next_b_sa
     assert handler.producers["B"].step.step_id == 1
     assert handler.producers["B"].applied is (not next_b_sampled)
     assert 0 not in handler.pending
+
+
+@pytest.mark.parametrize("rejected", [0, 3, 7])
+def test_virtual_group_accepts_exact_predecessor_after_draft_rejection(rejected):
+    handler = KeyedPPHandler(SimpleNamespace())
+    previous = SawtoothRequestStep("r", 0, 0, 100, 108, True, 7)
+    current = SawtoothRequestStep("r", 0, 1, 108 - rejected, 116 - rejected, True, 7)
+    handler.group_steps["r", 0] = previous
+    handler.admitted_steps[current.key] = 1
+    handler.begin_round(0, {"r": current})
+
+
+@pytest.mark.parametrize("start", [100, 109])
+def test_virtual_group_rejects_progress_outside_verified_suffix(start):
+    handler = KeyedPPHandler(SimpleNamespace())
+    previous = SawtoothRequestStep("r", 0, 0, 100, 108, True, 7)
+    current = SawtoothRequestStep("r", 0, 1, start, start + 8, True, 7)
+    handler.group_steps["r", 0] = previous
+    handler.admitted_steps[current.key] = 1
+    with pytest.raises(RuntimeError, match="predecessor"):
+        handler.begin_round(0, {"r": current})

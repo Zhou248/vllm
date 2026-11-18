@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 import multiprocessing
 import os
 import pickle
@@ -69,6 +70,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.executor.abstract import Executor, FailureCallback
+from vllm.v1.executor.deferred_output import DeferredOutputConfirm
 from vllm.v1.executor.vllm_net_devices import set_worker_net_device
 from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 from vllm.v1.sawtooth import SawtoothRoundSubmitted
@@ -757,6 +759,9 @@ class WorkerProc:
 
         scheduler_config = vllm_config.scheduler_config
         self.use_async_scheduling = scheduler_config.async_scheduling
+        self._confirm_fence = DeferredOutputConfirm()
+        self._defer_output_confirm = envs.VLLM_DEFER_OUTPUT_CONFIRM
+        self._confirm_log = envs.VLLM_CONFIRM_LOG
         # Sawtooth submits its complete cohort before reading responses. A
         # synchronous response enqueue can fill the response ring, block this
         # RPC thread, then fill the input ring before the engine can retire.
@@ -1084,7 +1089,23 @@ class WorkerProc:
                     if context is not None
                     else nullcontext()
                 ):
+                    pending = output
+                    started = time.perf_counter() if self._confirm_log else 0.0
                     output = output.get_output()
+                    if self._confirm_log:
+                        inner = getattr(pending, "_inner", pending)
+                        row = {
+                            "rank": self.rank,
+                            "result_gen": getattr(pending, "result_gen", None),
+                            "confirm_ms": (time.perf_counter() - started) * 1000,
+                            "sync_ms": getattr(inner, "_last_sync_ms", None),
+                            "pack_ms": getattr(inner, "_last_pack_ms", None),
+                        }
+                        try:
+                            with open(self._confirm_log, "a", encoding="utf-8") as handle:
+                                handle.write(json.dumps(row) + "\n")
+                        except OSError:
+                            pass
             except Exception as e:
                 logger.exception("Error getting async model runner output")
                 output = e
@@ -1141,6 +1162,9 @@ class WorkerProc:
 
         while True:
             output = self.async_output_queue.get()
+            payload = output.output if isinstance(output, TracedOutput) else output
+            if self._defer_output_confirm and isinstance(payload, AsyncModelRunnerOutput):
+                self._confirm_fence.wait(payload)
             self.enqueue_output(output)
 
     def worker_busy_loop(self):
@@ -1178,6 +1202,13 @@ class WorkerProc:
                 else nullcontext()
             ):
                 output = func(*args, **kwargs)
+
+            if method == "execute_model" and (
+                not args or getattr(args[0], "total_num_scheduled_tokens", 1) > 0
+            ):
+                self._confirm_fence.forward_queued()
+            elif method == "sample_tokens":
+                self._confirm_fence.stamp(output, self._confirm_fence.generation)
 
             if output_rank is None or self.rank == output_rank:
                 if trace_context is None:

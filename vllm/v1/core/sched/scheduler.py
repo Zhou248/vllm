@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
 import time
+
+import vllm.envs as envs
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
@@ -9,6 +11,8 @@ from typing import Any
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
+from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.core.sched.decode_tiers import DecodeTierCohorts, decode_request_tiers
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
     ECConnectorMetadata,
@@ -342,6 +346,41 @@ class Scheduler(SchedulerInterface):
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
+        self._decode_tier_policy = None
+        self._decode_tier_allowed = None
+        self._decode_tier_refs = ()
+        if envs.VLLM_DECODE_BALANCE:
+            spec = vllm_config.speculative_config
+            supported_spec = spec is None or (
+                getattr(spec, "method", None) == "dspark"
+                and getattr(spec, "enforce_eager", False)
+                and not getattr(spec, "enable_adaptive_verification", False)
+                and not getattr(spec, "uses_dynamic_speculative_decoding", lambda: False)()
+            )
+            if (
+                envs.VLLM_DECODE_BALANCE == "tiers"
+                and self.sawtooth_enabled
+                and self.parallel_config.pipeline_parallel_size == 2
+                and self.parallel_config.data_parallel_size == 1
+                and self.parallel_config.decode_context_parallel_size == 1
+                and self.use_v2_model_runner
+                and self.scheduler_config.async_scheduling
+                and supported_spec
+                and vllm_config.compilation_config.cudagraph_mode.decode_mode()
+                    == CUDAGraphMode.FULL
+            ):
+                tiers = decode_request_tiers(
+                    tuple(vllm_config.compilation_config.cudagraph_capture_sizes or ()),
+                    1 + self.num_spec_tokens,
+                    self.parallel_config.prefill_context_parallel_size,
+                    self.scheduler_config.max_num_seqs,
+                    self.scheduler_config.max_num_batched_tokens,
+                )
+                if tiers:
+                    self._decode_tier_policy = DecodeTierCohorts(tiers)
+                    logger.info("Sawtooth decode tiers: global request capacities=%s", tiers)
+            if self._decode_tier_policy is None:
+                logger.warning("Decode tiers disabled for this configuration")
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -579,6 +618,12 @@ class Scheduler(SchedulerInterface):
     def sawtooth_can_schedule(self, request: Request) -> bool:
         if not request.num_in_flight_tokens:
             return True
+        # Verification can shorten the prior interval. Do not admit a sampled
+        # successor until its accepted length has reached the scheduler.
+        if self.num_spec_tokens and not (
+            self.sawtooth_request_ledger.can_overlap_prefill(request.request_id)
+        ):
+            return False
         if self.sawtooth_defer_dependent_decode and self._sawtooth_is_decode(
             request, 1
         ):
@@ -636,7 +681,10 @@ class Scheduler(SchedulerInterface):
         prefill_len = self._sawtooth_prefill_lens.get(
             request.request_id, request.num_prompt_tokens
         )
-        return num_tokens == 1 and request.num_computed_tokens >= prefill_len
+        return (
+            0 < num_tokens <= 1 + self.num_spec_tokens
+            and request.num_computed_tokens >= prefill_len
+        )
 
     def sawtooth_has_decode_candidate(self) -> bool:
         """Read-only hint for the next schedule call, never allocate or promote."""
@@ -662,7 +710,8 @@ class Scheduler(SchedulerInterface):
             ):
                 for queue in (self.waiting, self.skipped_waiting):
                     if any(
-                        request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+                        request.status
+                        in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
                         and not request.num_in_flight_tokens
                         and not (
                             request.num_stale_output_tokens > 0
@@ -802,6 +851,45 @@ class Scheduler(SchedulerInterface):
             request.request_id, end
         )
 
+    def _sawtooth_tier_cap(self) -> int | None:
+        policy = getattr(self, "_decode_tier_policy", None)
+        self._decode_tier_allowed = None
+        if policy is None:
+            return None
+        live = tuple(sorted(
+            (r for r in self.running if not r.is_finished()),
+            key=lambda r: r.request_id,
+        ))
+        if (
+            self.waiting or self.skipped_waiting
+            or self.sawtooth_prefill_only
+            or self.sawtooth_pipeline_capacity < 2
+            or any(
+                not self._sawtooth_is_decode(r, 1)
+                or r.use_structured_output or r.resumable
+                for r in live
+            )
+        ):
+            policy.clear()
+            self._decode_tier_refs = ()
+            return None
+        members = tuple((r.request_id, id(r)) for r in live)
+        ready = {
+            (r.request_id, id(r)) for r in live
+            if self._sawtooth_running_tokens(r, self.current_step)
+                == 1 + self.num_spec_tokens
+        }
+        allowed = policy.choose(
+            members, ready,
+            quiescent=all(not r.num_in_flight_tokens for r in live),
+        )
+        # Retaining incarnations also prevents Python id reuse in cohort keys.
+        self._decode_tier_refs = live
+        if allowed is None:
+            return None
+        self._decode_tier_allowed = {key[0] for key in allowed}
+        return len(allowed)
+
     def _sawtooth_request_cap(self, defer_prefills: bool) -> int:
         """Leave independent requests for the other free pipeline slots.
 
@@ -810,6 +898,9 @@ class Scheduler(SchedulerInterface):
         set back into one batch. This is a request cap, not a token cap: long
         prefill chunks retain the configured token budget.
         """
+        tier_cap = self._sawtooth_tier_cap()
+        if tier_cap is not None:
+            return tier_cap
         if self.sawtooth_enabled and self.sawtooth_pipeline_capacity > 1:
             live = [request for request in self.running if not request.is_finished()]
             if (
@@ -948,6 +1039,12 @@ class Scheduler(SchedulerInterface):
             ):
                 break
             request = self.running[req_index]
+            if (
+                self._decode_tier_allowed is not None
+                and request.request_id not in self._decode_tier_allowed
+            ):
+                req_index += 1
+                continue
             if self.sawtooth_enabled:
                 candidate_tokens = self._sawtooth_running_tokens(
                     request, self.current_step
@@ -1057,7 +1154,10 @@ class Scheduler(SchedulerInterface):
                 request, request.num_computed_tokens, num_new_tokens
             )
             num_new_tokens = self._sawtooth_split_tail_tokens(
-                request, request.num_computed_tokens, num_new_tokens, num_scheduled_tokens
+                request,
+                request.num_computed_tokens,
+                num_new_tokens,
+                num_scheduled_tokens,
             )
 
             if num_new_tokens == 0:
@@ -1505,7 +1605,10 @@ class Scheduler(SchedulerInterface):
                         request, num_computed_tokens, num_new_tokens
                     )
                     num_new_tokens = self._sawtooth_split_tail_tokens(
-                        request, num_computed_tokens, num_new_tokens, num_scheduled_tokens
+                        request,
+                        num_computed_tokens,
+                        num_new_tokens,
+                        num_scheduled_tokens,
                     )
 
                     if num_new_tokens == 0:
@@ -1843,6 +1946,11 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        policy = getattr(self, "_decode_tier_policy", None)
+        if policy is not None:
+            policy.commit({
+                (rid, id(self.requests[rid])) for rid in num_scheduled_tokens
+            })
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -1948,6 +2056,9 @@ class Scheduler(SchedulerInterface):
                     >= self.requests[rid].num_tokens
                     + self.requests[rid].num_output_placeholders,
                     split_tail=self._sawtooth_tail_candidates.get(rid, False),
+                    num_speculative_tokens=len(
+                        scheduler_output.scheduled_spec_decode_tokens.get(rid, ())
+                    ),
                 )
                 for rid, count in num_scheduled_tokens.items()
             }
@@ -2393,10 +2504,11 @@ class Scheduler(SchedulerInterface):
                         if request.num_in_flight_tokens == 0:
                             self._free_request(request)
                         continue
-                    self.kv_cache_manager.cache_blocks(
-                        request,
-                        scheduler_output.sawtooth_token_ends[req_id],
-                    )
+                    if not self.num_spec_tokens:
+                        self.kv_cache_manager.cache_blocks(
+                            request,
+                            scheduler_output.sawtooth_token_ends[req_id],
+                        )
                 # Drain any stale share (see _preempt_request) in lockstep.
                 if request.num_stale_output_tokens > 0:
                     output_is_stale = True
@@ -2443,6 +2555,11 @@ class Scheduler(SchedulerInterface):
                         request.num_computed_tokens -= num_rejected
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
+                    if self.sawtooth_enabled:
+                        self.sawtooth_request_ledger.reject(
+                            scheduler_output.sawtooth_request_steps[req_id],
+                            num_rejected,
+                        )
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
                     num_draft_tokens=num_draft_tokens,
@@ -2464,6 +2581,15 @@ class Scheduler(SchedulerInterface):
                         num_accepted=num_accepted,
                         detailed=self.spec_decode_metrics_level == "detailed",
                     )
+
+            if self.sawtooth_enabled and self.num_spec_tokens:
+                self.kv_cache_manager.cache_blocks(
+                    request,
+                    min(
+                        self.sawtooth_request_ledger.requests[req_id].completed_end,
+                        request.num_tokens,
+                    ),
+                )
 
             # Free encoder inputs only after the step has actually executed.
             if request.has_encoder_inputs:

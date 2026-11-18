@@ -48,6 +48,16 @@ class SawtoothRequestStep:
     token_start: int
     token_end: int
     produces_sample: bool
+    num_speculative_tokens: int = 0
+
+    def follows(self, previous: "SawtoothRequestStep") -> bool:
+        """Allow only the verified suffix rollback of the exact predecessor."""
+        return (
+            self.predecessor == previous.key
+            and previous.token_end - previous.num_speculative_tokens
+            <= self.token_start
+            <= previous.token_end
+        )
 
     @property
     def key(self) -> tuple[str, int, int]:
@@ -120,7 +130,18 @@ class SawtoothRequestLedger:
         state = self.requests.get(request_id)
         return state is not None and state.tail_split
 
-    def admit(self, request_id, start, count, produces_sample, *, split_tail=False):
+    def admit(
+        self,
+        request_id,
+        start,
+        count,
+        produces_sample,
+        *,
+        split_tail=False,
+        num_speculative_tokens=0,
+    ):
+        if not 0 <= num_speculative_tokens < count:
+            raise ValueError("Speculative lease must include a non-draft token")
         state = self.requests.get(request_id)
         if state is None:
             state = _RequestSteps(self.next_generation, start, start)
@@ -137,6 +158,7 @@ class SawtoothRequestLedger:
             start,
             start + count,
             produces_sample,
+            num_speculative_tokens,
         )
         state.next_step += 1
         state.scheduled_end = step.token_end
@@ -167,6 +189,20 @@ class SawtoothRequestLedger:
             raise RuntimeError("Non-contiguous sawtooth request completion")
         state.live.popleft()
         state.completed_end = step.token_end
+
+    def reject(self, step: SawtoothRequestStep, num_rejected: int) -> None:
+        """Roll back only a settled draft suffix, before admitting a successor."""
+        state = self.requests[step.request_id]
+        if (
+            not 0 <= num_rejected <= step.num_speculative_tokens
+            or state.live
+            or state.next_step != step.step_id + 1
+            or state.completed_end != step.token_end
+            or state.scheduled_end != step.token_end
+        ):
+            raise RuntimeError("Unsafe sawtooth speculative rollback")
+        state.completed_end -= num_rejected
+        state.scheduled_end -= num_rejected
 
     def forget(self, request_id: str) -> None:
         state = self.requests.get(request_id)

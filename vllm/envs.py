@@ -298,6 +298,9 @@ if TYPE_CHECKING:
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_USE_V2_MODEL_RUNNER: bool | None = None
+    VLLM_DEFER_OUTPUT_CONFIRM: bool = True
+    VLLM_CONFIRM_LOG: str = ""
+    VLLM_DECODE_BALANCE: str = ""
     VLLM_LOG_MODEL_INSPECTION: bool = False
     VLLM_DEBUG_MFU_METRICS: bool = False
     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
@@ -598,6 +601,17 @@ def _resolve_rust_cli_path() -> str | None:
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    # Delay sampled-output confirmation until an independent forward is queued
+    # or its existing copy event is ready; 0 restores immediate confirmation.
+    "VLLM_DEFER_OUTPUT_CONFIRM": lambda: os.getenv(
+        "VLLM_DEFER_OUTPUT_CONFIRM", "1"
+    ).strip().lower() in {"1", "true", "yes"},
+    # Optional JSONL host confirmation timings. Empty disables instrumentation.
+    "VLLM_CONFIRM_LOG": lambda: os.getenv("VLLM_CONFIRM_LOG", "").strip(),
+    # Opt-in sawtooth PP2 uniform-decode graph-tier cohorts; empty keeps stock.
+    "VLLM_DECODE_BALANCE": lambda: os.getenv(
+        "VLLM_DECODE_BALANCE", ""
+    ).strip().lower(),
     # ================== Installation Time Env Vars ==================
     # Target device of vLLM, supporting [cuda (by default),
     # rocm, cpu]

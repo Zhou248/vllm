@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -165,7 +166,12 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.copy_event.record(copy_stream)
 
     def get_output(self) -> ModelRunnerOutput:
+        timed = bool(envs.VLLM_CONFIRM_LOG)
+        started = time.perf_counter() if timed else 0.0
         self.copy_event.synchronize()
+        if timed:
+            self._last_sync_ms = (time.perf_counter() - started) * 1000
+            started = time.perf_counter()
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.
@@ -203,6 +209,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 f"Mask: {mask.cpu().tolist()}"
             )
 
+        if timed:
+            self._last_pack_ms = (time.perf_counter() - started) * 1000
         return self.model_runner_output
 
 

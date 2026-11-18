@@ -146,7 +146,8 @@ than one, and virtual size of at least two. Core model adapters are provided for
 Qwen2, Qwen3, and Qwen3-MoE. A DeepSeek V4 architecture entry is accepted when
 the installed backend supplies its model and transport adapter.
 
-The feature fails closed for speculative decoding, data parallelism, prefill or
+The feature fails closed for speculative decoding except for the restricted
+[Ascend DeepSeek V4 DSpark path](sawtooth_dspark.md), data parallelism, prefill or
 decode context parallelism, DBO, LoRA, KV or encoder connectors, KV or weight
 offloading, pooling runners, and non-vLLM model implementations. Backends may
 reject additional combinations such as KVPP, sparse KV offload, or DSA context

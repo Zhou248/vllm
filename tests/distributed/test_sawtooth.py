@@ -114,8 +114,43 @@ def test_disabled_keeps_ordinary_pp_and_enabled_rejects_speculation():
         get_sawtooth_plan(config, 8)
 
 
-@pytest.mark.parametrize("pcp,tp,pp", [(4, 1, 2), (2, 1, 2), (4, 2, 2), (4, 1, 1)])
-def test_pcp4_tp1_pp2_capability_is_supported(pcp, tp, pp):
+def dspark_config():
+    return SimpleNamespace(
+        additional_config={"sawtooth_pipeline": {"enabled": True, "virtual_size": 2}},
+        use_v2_model_runner=True,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"])
+        ),
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        speculative_config=SimpleNamespace(method="dspark", enforce_eager=True),
+    )
+
+
+def test_dspark_stage_plan_accepts_supported_async_configuration():
+    assert get_sawtooth_plan(dspark_config(), 43).num_groups == 4
+
+
+@pytest.mark.parametrize(
+    "scope,field,value,message",
+    [
+        ("speculative_config", "method", "mtp", "other than DSpark"),
+        ("speculative_config", "enforce_eager", False, "draft graph capture"),
+        ("speculative_config", "enable_adaptive_verification", True, "adaptive"),
+        ("scheduler_config", "async_scheduling", False, "async scheduling"),
+        ("parallel_config", "data_parallel_size", 4, "data parallelism"),
+        ("parallel_config", "pipeline_parallel_size", 3, "PP2"),
+    ],
+)
+def test_dspark_rejects_unimplemented_combinations(scope, field, value, message):
+    config = dspark_config()
+    setattr(getattr(config, scope), field, value)
+    with pytest.raises(ValueError, match=message):
+        get_sawtooth_plan(config, 43)
+
+
+@pytest.mark.parametrize("pcp,tp,pp", [(4, 1, 2), (8, 1, 2), (2, 1, 2), (4, 2, 2), (8, 2, 2), (4, 1, 1), (8, 1, 1)])
+def test_pcp4_or_8_tp1_pp2_capability_is_supported(pcp, tp, pp):
     from vllm.distributed.sawtooth import validate_sawtooth_capabilities
     config = SimpleNamespace(
         additional_config={"sawtooth_pipeline": {"enabled": True}},
@@ -126,7 +161,7 @@ def test_pcp4_tp1_pp2_capability_is_supported(pcp, tp, pp):
             pipeline_parallel_size=pp,
         ),
     )
-    if (pcp, tp, pp) == (4, 1, 2):
+    if pcp in (4, 8) and tp == 1 and pp == 2:
         validate_sawtooth_capabilities(config)
     else:
         with pytest.raises(ValueError, match="PCP outside"):
@@ -142,3 +177,14 @@ def test_sas_metadata_reuse_is_explicit_and_requires_boolean():
     assert SawtoothConfig.from_vllm_config(config).enable_sas_metadata_reuse
     with pytest.raises(ValueError):
         SawtoothConfig(enable_sas_metadata_reuse="true")
+
+
+@pytest.mark.parametrize("pcp", [4, 8])
+def test_dspark_pcp_requires_tp1_and_keeps_draft_safety_checks(pcp):
+    config = dspark_config()
+    config.parallel_config.prefill_context_parallel_size = pcp
+    config.parallel_config.tensor_parallel_size = 1
+    assert get_sawtooth_plan(config, 43).num_groups == 4
+    config.speculative_config.enforce_eager = False
+    with pytest.raises(ValueError, match="draft graph capture"):
+        get_sawtooth_plan(config, 43)
