@@ -790,6 +790,14 @@ class Scheduler(SchedulerInterface):
                 high = mid - 1
         return low
 
+    def _sawtooth_prefill_end(self, request: Request) -> int:
+        if request.status == RequestStatus.RUNNING:
+            return self._sawtooth_prefill_lens.get(
+                request.request_id, request.num_prompt_tokens
+            )
+        # A resumed V2 worker receives all known tokens, including old outputs.
+        return request.num_tokens
+
     def _sawtooth_pair_budget(self, limit: int) -> int | None:
         """Balance prompt tokens across two heads, including mixed P/D pairs.
 
@@ -875,7 +883,6 @@ class Scheduler(SchedulerInterface):
                 or request.has_encoder_inputs
                 or request.use_structured_output
                 or request.resumable
-                or request.num_output_tokens
                 or request.num_stale_output_tokens
             ):
                 continue
@@ -912,9 +919,7 @@ class Scheduler(SchedulerInterface):
                             ]
                         blocks = tuple(groups)
                     start += hit_tokens
-            end = self._sawtooth_prefill_lens.get(
-                request.request_id, request.num_prompt_tokens
-            )
+            end = self._sawtooth_prefill_end(request)
             count = min(max(0, end - start), 2 * limit - available)
             if not count:
                 continue
@@ -990,13 +995,10 @@ class Scheduler(SchedulerInterface):
             or request.has_encoder_inputs
             or request.use_structured_output
             or request.resumable
-            or request.num_output_tokens
             or self.sawtooth_request_ledger.has_split_tail(request.request_id)
         ):
             return count
-        prefill_end = self._sawtooth_prefill_lens.get(
-            request.request_id, request.num_prompt_tokens
-        )
+        prefill_end = self._sawtooth_prefill_end(request)
         if start + count != prefill_end:
             return count
 
@@ -2935,6 +2937,23 @@ class Scheduler(SchedulerInterface):
                         self.sawtooth_request_ledger.requests[req_id].completed_end,
                         request.num_tokens,
                     ),
+                )
+
+            if (
+                self.sawtooth_enabled
+                and request.status == RequestStatus.RUNNING
+                and not output_is_stale
+            ):
+                # A dependent decode may wait while other requests prefill.
+                # Reclaim expired windows at completion instead of waiting for
+                # this request's next allocation. Exclude every in-flight token
+                # and apply speculative rollback first to preserve live readers.
+                self.kv_cache_manager.remove_skipped_blocks(
+                    request_id=req_id,
+                    processed_computed_tokens=max(
+                        0, request.num_computed_tokens - request.num_in_flight_tokens
+                    ),
+                    num_prompt_tokens=request.num_prompt_tokens,
                 )
 
             # Free encoder inputs only after the step has actually executed.

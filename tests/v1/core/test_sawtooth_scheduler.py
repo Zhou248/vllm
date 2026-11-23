@@ -808,9 +808,9 @@ def test_allocation_recycles_only_the_oldest_completed_boundary(monkeypatch):
     removed_at = []
     original = sched.kv_cache_manager.coordinator.remove_skipped_blocks
 
-    def record(rid, completed, **kwargs):
+    def record(rid, completed, *args, **kwargs):
         removed_at.append(completed)
-        return original(rid, completed, **kwargs)
+        return original(rid, completed, *args, **kwargs)
 
     monkeypatch.setattr(
         sched.kv_cache_manager.coordinator, "remove_skipped_blocks", record
@@ -902,3 +902,101 @@ def test_speculative_cache_does_not_publish_tokens_before_hashes_exist(accepted)
         == 31 + accepted
     )
     assert request.num_output_placeholders == 0
+
+
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_completed_prefill_reclaims_window_before_next_admission(prefix_caching):
+    """A finished chunk releases its old window even while its tail is live."""
+    sched = scheduler(
+        max_num_batched_tokens=16,
+        max_model_len=128,
+        num_blocks=64,
+        block_size=1,
+        enable_prefix_caching=prefix_caching,
+        kv_cache_spec=SlidingWindowSpec(
+            block_size=1,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+            sliding_window=4,
+        ),
+    )
+    (request,) = create_requests(1, num_tokens=48, max_tokens=8, block_size=1)
+    sched.add_request(request)
+    pending = []
+    for _ in range(2):
+        output = sched.schedule()
+        assert output.num_scheduled_tokens == {request.request_id: 16}
+        enable_successor(sched, output)
+        pending.append(output)
+    assert request.num_in_flight_tokens == 32
+    table = lambda: sched.kv_cache_manager.get_blocks(request.request_id).blocks[0]
+    original_ids = [block.block_id for block in table()]
+
+    # No schedule/allocate call between these completions: the tail still needs
+    # positions 13..31, but positions 0..12 are safe to return to the pool.
+    sched.update_from_output(pending[0], result(pending[0], sample=False))
+    assert request.num_in_flight_tokens == 16
+    assert all(block.is_null for block in table()[:13])
+    assert [block.block_id for block in table()[13:]] == original_ids[13:]
+    sched.update_from_output(pending[1], result(pending[1], sample=False))
+    assert request.num_in_flight_tokens == 0
+    assert all(block.is_null for block in table()[:29])
+    assert [block.block_id for block in table()[29:]] == original_ids[29:]
+    assert all(block.ref_cnt > 0 for block in table()[29:])
+    assert sched.kv_cache_manager.block_pool.get_num_free_blocks() == 60
+
+
+def pressure_pair(*, replay=False):
+    """A ready decode shares a 48-block SWA pool with an in-flight prefill."""
+    sched = scheduler(
+        max_num_seqs=16,
+        max_num_batched_tokens=32,
+        max_model_len=512,
+        num_blocks=48,
+        block_size=1,
+        enable_prefix_caching=False,
+        kv_cache_spec=SlidingWindowSpec(
+            block_size=1,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+            sliding_window=4,
+        ),
+    )
+    sched.scheduler_reserve_full_isl = False
+    decode = create_requests(1, num_tokens=8, max_tokens=64)[0]
+    prefill = create_requests(1, num_tokens=64, max_tokens=64)[0]
+    prefill.request_id = "long-prefill"
+    if replay:
+        prefill.append_output_token_ids([7])
+    sched.add_request(decode)
+    first = sched.schedule()
+    sched.sawtooth_mark_head_enqueued(first)
+    sched.sawtooth_mark_tail_enqueued(first)
+    sched.update_from_output(first, result(first))
+    sched.sawtooth_balance_prefill_pairs = True
+    sched.sawtooth_split_prefill_tail = True
+    sched.sawtooth_request_ledger.allow_prefill_overlap = True
+    decode.next_decode_eligible_step = 100
+    sched.add_request(prefill)
+    sched.max_num_scheduled_tokens = 16
+    sched.sawtooth_pair_head = True
+    pending = sched.schedule()
+    assert pending.num_scheduled_tokens == {prefill.request_id: 16}
+    sched.sawtooth_mark_head_enqueued(pending)
+    sched.sawtooth_mark_tail_enqueued(pending)
+    decode.next_decode_eligible_step = 0
+    sched.max_num_scheduled_tokens = 32
+    return sched, decode, prefill, pending
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_kv_pressure_pair_budget_includes_recompute(replay):
+    sched, decode, prefill, _ = pressure_pair(replay=replay)
+    output = sched.schedule()
+    assert decode.num_preemptions == prefill.num_preemptions == 0
+    assert output.num_scheduled_tokens == {
+        decode.request_id: 1,
+        prefill.request_id: 14,
+    }
