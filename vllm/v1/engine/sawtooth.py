@@ -7,11 +7,13 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from vllm.distributed.sawtooth import get_sawtooth_plan
+from vllm.v1.engine.sawtooth_decode_split import split_decode_output
 from vllm.v1.sawtooth import (
     SawtoothExecution,
     SawtoothRoundCompleted,
     SawtoothRoundSubmitted,
 )
+from vllm.v1.sawtooth_prepare import build_cpu_input_plan
 from vllm.v1.sawtooth_trace import (
     command_context,
     get_sawtooth_schedule_trace,
@@ -71,6 +73,28 @@ class SawtoothEngine:
         self.execution_queue: deque[tuple[LogicalBatch, SawtoothExecution, Any]] = (
             deque()
         )
+        self.pd_cpu_prepare = (
+            self.plan.config.enable_pd_cpu_prepare
+            and config.speculative_config is None
+        )
+        self.decode_split_enabled = self.plan.config.enable_single_decode_pad_split
+        self.pending_decode_split = None
+        self.decode_split_cohort = False
+        self.decode_capture_sizes = tuple(
+            config.compilation_config.cudagraph_capture_sizes or ()
+        ) if self.decode_split_enabled else ()
+        if self.decode_split_enabled:
+            if (
+                not self.round_slot_scheduling
+                or config.parallel_config.data_parallel_size != 1
+                or config.speculative_config is not None
+                or config.lora_config is not None
+                or not self.decode_capture_sizes
+            ):
+                raise ValueError(
+                    "Single decode pad split requires round slots, DP1, "
+                    "captured decode graphs, no speculative decoding or LoRA"
+                )
         self.next_batch_id = 0
         self.command_seq = 0
         self.phase_limit: int | None = None
@@ -79,6 +103,11 @@ class SawtoothEngine:
         return bool(self.active or self.controls)
 
     def _dispatch(self, batch, round_id):
+        if round_id == 0 and self.pd_cpu_prepare:
+            batch.scheduler_output = replace(
+                batch.scheduler_output,
+                sawtooth_cpu_input_plan=build_cpu_input_plan(batch.scheduler_output),
+            )
         command = SawtoothExecution(
             batch.batch_id,
             round_id,
@@ -201,6 +230,10 @@ class SawtoothEngine:
 
     def _can_admit(self):
         scheduler = self.core.scheduler
+        if self.pending_decode_split is not None:
+            return bool(self.slots)
+        if self.decode_split_cohort and self.active:
+            return False
         if self._pair_blocks_admission():
             return False
         if not self.slots or not scheduler.has_requests():
@@ -258,6 +291,10 @@ class SawtoothEngine:
         return self.core.scheduler.update_from_output(output, result), False
 
     def _schedule(self):
+        if self.pending_decode_split is not None:
+            output = self.pending_decode_split
+            self.pending_decode_split = None
+            return output
         self.core.scheduler.sawtooth_available_batches = len(self.slots)
         # P, PD and D heads all occupy a position in the same execution pair.
         self.core.scheduler.sawtooth_pair_head = (
@@ -282,6 +319,25 @@ class SawtoothEngine:
             )
         )
         output = self.core.scheduler.schedule(self.core._should_throttle_prefills())
+        if (
+            self.decode_split_enabled
+            and not self.active
+            and not self.controls
+            and len(self.slots) >= 2
+            and set(output.num_scheduled_tokens) == {
+                req.request_id for req in self.core.scheduler.running
+                if not req.is_finished()
+            }
+            and not self.core.scheduler.waiting
+            and not self.core.scheduler.kv_holding_waiting
+            and not self.core.scheduler.sawtooth_has_prefill_candidate(
+                require_eligible=False
+            )
+        ):
+            pair = split_decode_output(output, self.decode_capture_sizes)
+            if pair is not None:
+                output, self.pending_decode_split = pair
+                self.decode_split_cohort = True
         trace = get_sawtooth_schedule_trace()
         if trace.enabled:
             trace.emit(
@@ -308,6 +364,8 @@ class SawtoothEngine:
         return output
 
     def step(self):
+        if not self.active and self.pending_decode_split is None:
+            self.decode_split_cohort = False
         if self.round_slot_scheduling and len(self.execution_queue) >= self.capacity:
             return self._retire_round()
         if self.plan.config.enable_prefill_chunk_overlap:

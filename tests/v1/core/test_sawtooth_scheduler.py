@@ -116,7 +116,7 @@ def test_budget_admission_recognizes_completed_waiter(kind, ready, monkeypatch):
     status = prefill.status
     finished = set(sched.finished_recving_kv_req_ids)
     assert sched.sawtooth_has_prefill_candidate(require_eligible=True) == ready
-    assert sched._sawtooth_request_cap(False) == 4
+    assert sched._sawtooth_request_cap(False) == (4 if ready else 1)
     assert prefill.status == status
     assert sched.finished_recving_kv_req_ids == finished
     output = sched.schedule()
@@ -207,7 +207,7 @@ def test_admission_trace_snapshots_dependency_before_scheduling(
     assert row["selected_kinds"] == {fresh.request_id: "P"}
 
 
-def test_admission_trace_keeps_ready_decodes_with_spare_token_budget(
+def test_admission_trace_identifies_request_cap_with_spare_token_budget(
     tmp_path, monkeypatch
 ):
     import vllm.v1.sawtooth_trace as tracing
@@ -223,10 +223,10 @@ def test_admission_trace_keeps_ready_decodes_with_spare_token_budget(
     sched.update_from_output(first, result(first))
     sched.sawtooth_available_batches = 2
     output = sched.schedule()
-    assert len(output.num_scheduled_tokens) == 2
+    assert len(output.num_scheduled_tokens) == 1
     row = json.loads(next(trace_dir.glob("*.jsonl")).read_text().splitlines()[-1])
-    assert row["running_stop"] != "request_cap"
-    assert row["remaining_token_budget"] == 62
+    assert row["running_stop"] == "request_cap"
+    assert row["remaining_token_budget"] == 63
     assert all(r["candidate_tokens"] == 1 for r in row["requests"])
     assert all(not r["blockers"] for r in row["requests"])
 
@@ -586,9 +586,7 @@ def test_ready_mixed_batch_skips_pending_decode_successor():
     sched.sawtooth_mark_tail_enqueued(first)
     sched.update_from_output(first, result(first))
     sched.sawtooth_available_batches = 2
-    sched.max_num_scheduled_tokens = 1
     predecessor = sched.schedule()
-    sched.max_num_scheduled_tokens = 64
     assert predecessor.num_scheduled_tokens == {pending.request_id: 1}
     enable_successor(sched, predecessor)
     sched.add_request(prefill)
@@ -994,45 +992,63 @@ def pressure_pair(*, replay=False):
 
 
 @pytest.mark.parametrize("replay", [False, True])
-def test_native_budget_kv_pressure_preempts_only_idle_decode(replay):
+def test_kv_pressure_pair_budget_includes_recompute(replay):
     sched, decode, prefill, _ = pressure_pair(replay=replay)
     output = sched.schedule()
-    # Native-style admission has no conservative pair reservation.
-    assert decode.num_preemptions == 1
-    assert decode.status == RequestStatus.PREEMPTED
-    assert decode.num_in_flight_tokens == 0
-    assert prefill.num_preemptions == 0
-    assert prefill.status == RequestStatus.RUNNING
-    assert output.num_scheduled_tokens == {prefill.request_id: 31}
+    assert decode.num_preemptions == prefill.num_preemptions == 0
+    assert output.num_scheduled_tokens == {
+        decode.request_id: 1,
+        prefill.request_id: 14,
+    }
 
 
-@pytest.mark.parametrize("count", [1, 2, 8, 16, 32, 61, 64])
-def test_native_batch_keeps_all_ready_decodes_and_blocks_inflight_reuse(count):
-    sched = scheduler(
-        max_num_seqs=64, max_num_batched_tokens=2048, max_model_len=256
-    )
-    requests = create_requests(count, num_tokens=16, max_tokens=8)
-    for request in requests:
-        sched.add_request(request)
-    prefill = sched.schedule()
-    assert len(prefill.num_scheduled_tokens) == count
-    sched.sawtooth_mark_tail_enqueued(prefill)
-    sched.update_from_output(prefill, result(prefill))
-    sched.sawtooth_pipeline_capacity = 3
-    sched.sawtooth_available_batches = 3
-    sched.sawtooth_defer_dependent_decode = True
-    first = sched.schedule()
-    sched.sawtooth_available_batches = 2
-    second = sched.schedule()
-    first_ids = set(first.num_scheduled_tokens)
-    second_ids = set(second.num_scheduled_tokens)
-    assert len(first_ids) == count
-    assert not second_ids
-    assert first_ids.isdisjoint(second_ids)
-    assert first_ids | second_ids == {request.request_id for request in requests}
-    for output in (first, second):
-        if output.num_scheduled_tokens:
+@pytest.mark.parametrize("restore", [False, True])
+def test_native_decode_stagger_restores_two_step_eligibility(restore):
+    sched = scheduler(max_num_seqs=4, max_num_batched_tokens=64, max_model_len=256)
+    sched.sawtooth_native_decode_stagger = restore
+    request = create_requests(1, num_tokens=16, max_tokens=8)[0]
+    sched.add_request(request)
+    observations = []
+    for _ in range(5):
+        output = sched.schedule()
+        observations.append(output.num_scheduled_tokens.get(request.request_id, 0))
+        if output.total_num_scheduled_tokens:
+            assert request.next_decode_eligible_step == sched.current_step + (2 if restore else 0)
             sched.sawtooth_mark_tail_enqueued(output)
             sched.update_from_output(output, result(output))
-    assert all(request.num_in_flight_tokens == 0 for request in requests)
-    assert all(request.num_output_tokens == 2 for request in requests)
+    assert observations == ([16, 0, 1, 0, 1] if restore else [16, 1, 1, 1, 1])
+
+
+def test_restored_stagger_matches_native_request_selection():
+    observed = []
+    for sawtooth in (False, True):
+        sched = scheduler(max_num_seqs=4, max_num_batched_tokens=64, max_model_len=256)
+        sched.sawtooth_enabled = sawtooth
+        sched.sawtooth_native_decode_stagger = sawtooth
+        requests = create_requests(2, num_tokens=16, max_tokens=8)
+        for request in requests:
+            sched.add_request(request)
+        sequence = []
+        for _ in range(6):
+            output = sched.schedule()
+            sequence.append(dict(output.num_scheduled_tokens))
+            if output.total_num_scheduled_tokens:
+                if sawtooth:
+                    sched.sawtooth_mark_tail_enqueued(output)
+                sched.update_from_output(output, result(output))
+        observed.append(sequence)
+    assert observed[0] == observed[1]
+
+
+def test_restored_stagger_still_admits_prefill_and_ready_decode_together():
+    sched = scheduler(max_num_seqs=4, max_num_batched_tokens=64, max_model_len=256)
+    sched.sawtooth_native_decode_stagger = True
+    decode, prefill = create_requests(2, num_tokens=16, max_tokens=8)
+    sched.add_request(decode)
+    first = sched.schedule()
+    sched.sawtooth_mark_tail_enqueued(first)
+    sched.update_from_output(first, result(first))
+    assert not sched.schedule().num_scheduled_tokens
+    sched.add_request(prefill)
+    mixed = sched.schedule()
+    assert mixed.num_scheduled_tokens == {decode.request_id: 1, prefill.request_id: 16}

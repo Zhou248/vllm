@@ -53,7 +53,10 @@ class AsyncScheduler(Scheduler):
                 # Set the next step index in which this request is eligible to be
                 # scheduled for decode (for PP microbatching).
                 request.next_decode_eligible_step = self.current_step + (
-                    0 if self.sawtooth_enabled else self.decode_stagger
+                    0
+                    if self.sawtooth_enabled
+                    and not self.sawtooth_native_decode_stagger
+                    else self.decode_stagger
                 )
 
     def _update_request_with_output(

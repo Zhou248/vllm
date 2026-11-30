@@ -76,6 +76,7 @@ from vllm.v1.outputs import (
     ECConnectorOutput,
     ModelRunnerOutput,
 )
+from vllm.v1.sawtooth_prepare import get_cpu_input_plan
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.watermarking.spec_decode import (
@@ -1288,12 +1289,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         # batch_idx -> req_id
-        req_ids = sort_batch_req_ids(
-            num_tokens_per_req, draft_tokens, self.decode_query_len
-        )
-
-        numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
-        num_scheduled_tokens = np.fromiter(numtoks_iter, dtype=np.int32, count=num_reqs)
+        cpu_plan = get_cpu_input_plan(scheduler_output)
+        if cpu_plan is not None and self.decode_query_len == 1:
+            req_ids = list(cpu_plan[0])
+            num_scheduled_tokens = np.asarray(cpu_plan[1], dtype=np.int32)
+        else:
+            req_ids = sort_batch_req_ids(
+                num_tokens_per_req, draft_tokens, self.decode_query_len
+            )
+            numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
+            num_scheduled_tokens = np.fromiter(
+                numtoks_iter, dtype=np.int32, count=num_reqs
+            )
 
         idx_mapping_iter = map(self.req_states.req_id_to_index.__getitem__, req_ids)
         idx_mapping_np = np.fromiter(idx_mapping_iter, dtype=np.intp, count=num_reqs)
@@ -1780,10 +1787,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        split_graph_size = scheduler_output.sawtooth_decode_graph_size
+        if split_graph_size and (
+            dummy_run or is_profile or uniform_tok_count != 1
+            or batch_req_state is None or batch_req_state.has_prefill
+            or num_reqs > split_graph_size or self.dp_size != 1
+        ):
+            raise RuntimeError("Invalid padded decode split graph dispatch")
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
-            num_reqs,
-            num_toks,
+            split_graph_size or num_reqs,
+            split_graph_size or num_toks,
             uniform_tok_count,
             self.dp_size,
             self.dp_rank,
@@ -1797,6 +1811,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_decode=uniform_tok_count == self.decode_query_len,
         )
 
+        if split_graph_size and (
+            batch_desc.cg_mode != CUDAGraphMode.FULL
+            or batch_desc.num_tokens != split_graph_size
+            or batch_desc.num_reqs != split_graph_size
+        ):
+            raise RuntimeError("Padded decode split requires its exact captured graph")
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)

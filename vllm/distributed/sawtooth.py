@@ -26,6 +26,9 @@ class SawtoothConfig:
     enable_prefill_pair_balance: bool = False
     enable_decode_sas_metadata_reuse: bool = False
     enable_round_slot_scheduling: bool = False
+    enable_single_decode_pad_split: bool = False
+    enable_native_decode_stagger: bool = False
+    enable_pd_cpu_prepare: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
@@ -40,6 +43,14 @@ class SawtoothConfig:
             raise ValueError("enable_sas_metadata_reuse must be a boolean")
         if type(self.enable_decode_sas_metadata_reuse) is not bool:
             raise ValueError("enable_decode_sas_metadata_reuse must be a boolean")
+        if type(self.enable_native_decode_stagger) is not bool:
+            raise ValueError("enable_native_decode_stagger must be a boolean")
+        if type(self.enable_pd_cpu_prepare) is not bool:
+            raise ValueError("enable_pd_cpu_prepare must be a boolean")
+        if self.enable_single_decode_pad_split and self.enable_native_decode_stagger:
+            raise ValueError("Choose pad split or native stagger, not both")
+        if type(self.enable_single_decode_pad_split) is not bool:
+            raise ValueError("enable_single_decode_pad_split must be a boolean")
         if type(self.enable_round_slot_scheduling) is not bool:
             raise ValueError("enable_round_slot_scheduling must be a boolean")
         if type(self.virtual_size) is not int or self.virtual_size < 1:
@@ -74,6 +85,9 @@ class SawtoothConfig:
             "enable_prefill_pair_balance",
             "enable_decode_sas_metadata_reuse",
             "enable_round_slot_scheduling",
+            "enable_single_decode_pad_split",
+            "enable_native_decode_stagger",
+            "enable_pd_cpu_prepare",
         }
         if unknown:
             raise ValueError(f"Unknown sawtooth_pipeline options: {sorted(unknown)}")
@@ -104,6 +118,9 @@ class SawtoothConfig:
             raw.get("enable_prefill_pair_balance", False),
             raw.get("enable_decode_sas_metadata_reuse", False),
             raw.get("enable_round_slot_scheduling", False),
+            raw.get("enable_single_decode_pad_split", False),
+            raw.get("enable_native_decode_stagger", False),
+            raw.get("enable_pd_cpu_prepare", False),
         )
 
 
