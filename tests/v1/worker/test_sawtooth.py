@@ -53,7 +53,7 @@ def test_sample_consumption_uses_request_identity_not_virtual_round_count():
             )
             return True
 
-        def get_prev_sampled_outputs(self, draft_tokens):
+        def get_prev_sampled_outputs(self):
             return {"producer": self.queue.popleft().request_id}
 
     native = Native()
@@ -99,7 +99,7 @@ def ready_fixture(*, last=False):
 
     native.receive = receive
 
-    def previous(_):
+    def previous():
         slot = native.queue.popleft()
         return {
             "producer": tuple(

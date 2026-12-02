@@ -61,9 +61,7 @@ class KeyedPPHandler:
         original_queue = self.native.queue
         try:
             self.native.queue = deque([pending])
-            outputs = self.native.get_prev_sampled_outputs(
-                runner.req_states.draft_tokens
-            )
+            outputs = self.native.get_prev_sampled_outputs()
         finally:
             self.native.queue = original_queue
         if outputs is not None:
