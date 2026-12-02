@@ -111,6 +111,13 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
             else vllm_config.cache_config
         ),
         load_config=get_pp_safe_draft_load_config(get_draft_load_config(vllm_config)),
+        # The unsharded local draft does not execute target virtual stages.
+        additional_config={
+            **vllm_config.additional_config,
+            "sawtooth_pipeline": {"enabled": False},
+        }
+        if vllm_config.additional_config.get("sawtooth_pipeline", {}).get("enabled")
+        else vllm_config.additional_config,
     )
     # VllmConfig post-init restores the target's quant config because the target
     # config is retained for DSpark's target-layer metadata, so we must override it.

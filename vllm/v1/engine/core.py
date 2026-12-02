@@ -35,6 +35,7 @@ from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
 )
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
+from vllm.distributed.sawtooth import is_sawtooth_enabled
 from vllm.logger import configure_logging, init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
 from vllm.lora.request import LoRARequest
@@ -243,6 +244,11 @@ class EngineCore:
                 hash_block_size,
                 caching_hash_fn,
                 vllm_config.num_hash_lookahead_tokens,
+                # Bound the CPU-only hash snapshot even for million-token
+                # model contexts. This does not retain or pin any KV blocks.
+                max_cached_prompt_tokens=(
+                    131072 if is_sawtooth_enabled(vllm_config) and vllm_config.cache_config.enable_prefix_caching else 0
+                ),
             )
             self.prefix_hash_config = PrefixHashConfig(
                 hash_algo=vllm_config.cache_config.prefix_caching_hash_algo,
@@ -255,6 +261,15 @@ class EngineCore:
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
         self.async_scheduling = vllm_config.scheduler_config.async_scheduling
+
+        from vllm.distributed.sawtooth import is_sawtooth_enabled
+
+        self.sawtooth_engine = None
+        if is_sawtooth_enabled(vllm_config):
+            from vllm.v1.engine.sawtooth import SawtoothEngine
+
+            self.sawtooth_engine = SawtoothEngine(self)
+            self.step_fn = self.sawtooth_engine.step
 
         self.aborts_queue = queue.Queue[list[str]]()
 
@@ -1784,6 +1799,7 @@ class EngineCoreProc(EngineCore):
             self.engines_running
             or self.scheduler.has_requests()
             or bool(self.batch_queue)
+            or bool(self.sawtooth_engine)
         )
 
     def is_running(self) -> bool:

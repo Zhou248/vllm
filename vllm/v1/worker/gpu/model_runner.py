@@ -44,6 +44,7 @@ from vllm.distributed.aux_output_connector.worker import (
     get_aux_output_connector,
 )
 from vllm.distributed.parallel_state import get_dcp_group, get_pp_group
+from vllm.distributed.pp_config import PPTransportConfig
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
@@ -87,6 +88,7 @@ from vllm.v1.outputs import (
     ECConnectorOutput,
     ModelRunnerOutput,
 )
+from vllm.v1.sawtooth_prepare import get_cpu_input_plan
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.watermarking.spec_decode import (
@@ -346,6 +348,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_num_reqs=self.max_num_reqs,
                 num_speculative_steps=self.num_speculative_steps,
                 device=self.device,
+                pack_samples=PPTransportConfig.from_vllm_config(
+                    vllm_config
+                ).pack_samples,
             )
 
         # Samplers and decode_query_len created in load_model() after
@@ -1392,12 +1397,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         # batch_idx -> req_id
-        req_ids = sort_batch_req_ids(
-            num_tokens_per_req, draft_tokens, self.decode_query_len
-        )
-
-        numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
-        num_scheduled_tokens = np.fromiter(numtoks_iter, dtype=np.int32, count=num_reqs)
+        cpu_plan = get_cpu_input_plan(scheduler_output)
+        if cpu_plan is not None and self.decode_query_len == 1:
+            req_ids = list(cpu_plan[0])
+            num_scheduled_tokens = np.asarray(cpu_plan[1], dtype=np.int32)
+        else:
+            req_ids = sort_batch_req_ids(
+                num_tokens_per_req, draft_tokens, self.decode_query_len
+            )
+            numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
+            num_scheduled_tokens = np.fromiter(
+                numtoks_iter, dtype=np.int32, count=num_reqs
+            )
 
         idx_mapping_iter = map(self.req_states.req_id_to_index.__getitem__, req_ids)
         idx_mapping_np = np.fromiter(idx_mapping_iter, dtype=np.intp, count=num_reqs)
@@ -1834,7 +1845,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
-        if not dummy_run:
+        if not dummy_run and not getattr(self, "_sawtooth_skip_lifecycle", False):
             self.draft_tokens_handler.begin_step(scheduler_output)
             # Update the request states.
             self.update_pp_decode_requests()
@@ -1891,10 +1902,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        split_graph_size = scheduler_output.sawtooth_decode_graph_size
+        if split_graph_size and (
+            dummy_run
+            or is_profile
+            or uniform_tok_count != 1
+            or batch_req_state is None
+            or batch_req_state.has_prefill
+            or num_reqs > split_graph_size
+            or self.dp_size != 1
+        ):
+            raise RuntimeError("Invalid padded decode split graph dispatch")
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
-            num_reqs,
-            num_toks,
+            split_graph_size or num_reqs,
+            split_graph_size or num_toks,
             uniform_tok_count,
             self.dp_size,
             self.dp_rank,
@@ -1909,6 +1931,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
 
+        if split_graph_size and (
+            batch_desc.cg_mode != CUDAGraphMode.FULL
+            or batch_desc.num_tokens != split_graph_size
+            or batch_desc.num_reqs != split_graph_size
+        ):
+            raise RuntimeError("Padded decode split requires its exact captured graph")
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -2095,12 +2123,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             assert intermediate_tensors is not None
             assert self.intermediate_tensors is not None
             n = input_batch.num_tokens_after_padding
-            new_tensors = {
-                k: v[:n]
-                if dummy_run
-                else v[:n].copy_(intermediate_tensors.tensors[k][:n])
-                for k, v in self.intermediate_tensors.tensors.items()
-            }
+            if getattr(self, "_sawtooth_active", False) and not dummy_run:
+                from vllm.v1.worker.gpu.sawtooth import copy_stage_inputs
+
+                new_tensors = copy_stage_inputs(
+                    self.intermediate_tensors, intermediate_tensors, n
+                )
+            else:
+                new_tensors = {
+                    k: v[:n]
+                    if dummy_run
+                    else v[:n].copy_(intermediate_tensors.tensors[k][:n])
+                    for k, v in self.intermediate_tensors.tensors.items()
+                }
             model_inputs["intermediate_tensors"] = IntermediateTensors(new_tensors)
             del intermediate_tensors
 

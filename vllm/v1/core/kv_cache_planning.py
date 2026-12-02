@@ -9,6 +9,7 @@ from dataclasses import replace
 from functools import partial, reduce
 from typing import TYPE_CHECKING, Any
 
+from vllm.distributed.sawtooth import is_sawtooth_enabled
 from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
@@ -291,6 +292,8 @@ def may_override_num_blocks(vllm_config: VllmConfig, num_blocks: int) -> int:
     """
     if vllm_config.cache_config.num_gpu_blocks_override is not None:
         num_blocks = vllm_config.cache_config.num_gpu_blocks_override
+    if is_sawtooth_enabled(vllm_config):
+        return num_blocks // 4 * 4
     return num_blocks
 
 
@@ -1631,6 +1634,14 @@ def get_kv_cache_configs(
             )
             adjusted_memory.append(override * bytes_per_block)
         available_memory = adjusted_memory
+
+    if is_sawtooth_enabled(vllm_config):
+        available_memory = list(available_memory)
+        for rank, groups in enumerate(projected_groups_per_worker):
+            if groups:
+                stride = _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
+                blocks = may_override_num_blocks(vllm_config, available_memory[rank] // stride)
+                available_memory[rank] = blocks * stride
 
     # Reserve the null block BlockPool permanently holds back, so auto-fit and
     # the capacity check both plan against usable blocks. Allocation below

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from vllm.multimodal.utils import strip_covered_mm_data
 from vllm.utils.gc_utils import untrack_long_lists
+from vllm.v1.sawtooth import SawtoothExecution, SawtoothRequestStep
 
 if TYPE_CHECKING:
     import numpy as np
@@ -305,6 +306,19 @@ class SchedulerOutput:
     # (non-final prefill chunks, or requests sure to reach max_tokens), so the
     # drafter can skip proposing them.
     skip_drafts: bool = False
+    # A virtual round is not a new token scheduling step.
+    sawtooth_execution: SawtoothExecution | None = None
+    sawtooth_token_ends: dict[str, int] | None = None
+    sawtooth_request_steps: dict[str, SawtoothRequestStep] | None = None
+    # Admission-time snapshot: at least one true V2 decode row, even if mixed
+    # with prefill. Virtual rounds must not recompute it from live request state.
+    sawtooth_has_decode: bool = False
+    # Graph capacity only; padding rows never enter scheduler request state.
+    sawtooth_decode_graph_size: int = 0
+    # Immutable request order/counts/offsets. Worker indices remain worker-local.
+    sawtooth_cpu_input_plan: (
+        tuple[tuple[str, ...], tuple[int, ...], tuple[int, ...]] | None
+    ) = None
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
