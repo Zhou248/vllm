@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pipeline Parallelism utils for V2 Model Runner."""
 
-import os
 from collections import deque
 from dataclasses import dataclass
 
@@ -64,7 +63,12 @@ class PPHandler:
     """
 
     def __init__(
-        self, max_num_reqs: int, num_speculative_steps: int, device: torch.device
+        self,
+        max_num_reqs: int,
+        num_speculative_steps: int,
+        device: torch.device,
+        *,
+        pack_samples: bool = False,
     ):
         self.is_last_rank = get_pp_group().is_last_rank
         self.last_rank = get_pp_group().last_rank
@@ -73,10 +77,7 @@ class PPHandler:
         self.device = device
         # Fixed launch configuration must agree on every PP rank. Speculative
         # mode keeps its existing token/count/draft protocol.
-        self.pack_samples = (
-            os.environ.get("VLLM_ASCEND_PACKED_PP_SAMPLES", "0") == "1"
-            and num_speculative_steps == 0
-        )
+        self.pack_samples = pack_samples and num_speculative_steps == 0
         self.main_stream = torch.cuda.current_stream(device)
         self.broadcast_stream = torch.cuda.Stream(device)
 

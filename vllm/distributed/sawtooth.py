@@ -8,7 +8,7 @@ the scheduler and workers can independently construct and compare the same plan.
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from hashlib import sha256
 from itertools import accumulate
 from typing import Any, Protocol
@@ -31,28 +31,11 @@ class SawtoothConfig:
     enable_pd_cpu_prepare: bool = False
 
     def __post_init__(self) -> None:
-        if not isinstance(self.enabled, bool):
-            raise ValueError("enabled must be a boolean")
-        if type(self.enable_early_admission) is not bool:
-            raise ValueError("enable_early_admission must be a boolean")
-        if type(self.enable_prefill_chunk_overlap) is not bool:
-            raise ValueError("enable_prefill_chunk_overlap must be a boolean")
-        if type(self.enable_prefill_pair_balance) is not bool:
-            raise ValueError("enable_prefill_pair_balance must be a boolean")
-        if type(self.enable_sas_metadata_reuse) is not bool:
-            raise ValueError("enable_sas_metadata_reuse must be a boolean")
-        if type(self.enable_decode_sas_metadata_reuse) is not bool:
-            raise ValueError("enable_decode_sas_metadata_reuse must be a boolean")
-        if type(self.enable_native_decode_stagger) is not bool:
-            raise ValueError("enable_native_decode_stagger must be a boolean")
-        if type(self.enable_pd_cpu_prepare) is not bool:
-            raise ValueError("enable_pd_cpu_prepare must be a boolean")
+        for field in fields(self):
+            if field.type is bool and type(getattr(self, field.name)) is not bool:
+                raise ValueError(f"{field.name} must be a boolean")
         if self.enable_single_decode_pad_split and self.enable_native_decode_stagger:
             raise ValueError("Choose pad split or native stagger, not both")
-        if type(self.enable_single_decode_pad_split) is not bool:
-            raise ValueError("enable_single_decode_pad_split must be a boolean")
-        if type(self.enable_round_slot_scheduling) is not bool:
-            raise ValueError("enable_round_slot_scheduling must be a boolean")
         if type(self.virtual_size) is not int or self.virtual_size < 1:
             raise ValueError("virtual_size must be positive")
         if self.max_live_batches is not None and (
@@ -74,54 +57,10 @@ class SawtoothConfig:
         raw = additional.get("sawtooth_pipeline", {})
         if not isinstance(raw, dict):
             raise ValueError("sawtooth_pipeline must be an object")
-        unknown = set(raw) - {
-            "enabled",
-            "virtual_size",
-            "layer_boundaries",
-            "max_live_batches",
-            "enable_early_admission",
-            "enable_prefill_chunk_overlap",
-            "enable_sas_metadata_reuse",
-            "enable_prefill_pair_balance",
-            "enable_decode_sas_metadata_reuse",
-            "enable_round_slot_scheduling",
-            "enable_single_decode_pad_split",
-            "enable_native_decode_stagger",
-            "enable_pd_cpu_prepare",
-        }
+        unknown = set(raw) - {field.name for field in fields(cls)}
         if unknown:
             raise ValueError(f"Unknown sawtooth_pipeline options: {sorted(unknown)}")
-        enabled = raw.get("enabled", False)
-        if not isinstance(enabled, bool):
-            raise ValueError("sawtooth_pipeline.enabled must be a boolean")
-        virtual_size = raw.get("virtual_size", 1)
-        if type(virtual_size) is not int or virtual_size < 1:
-            raise ValueError("sawtooth_pipeline.virtual_size must be positive")
-        window = raw.get("max_live_batches")
-        if window is not None and (type(window) is not int or window < 1):
-            raise ValueError("sawtooth_pipeline.max_live_batches must be positive")
-        boundaries = raw.get("layer_boundaries")
-        if boundaries is not None:
-            if not isinstance(boundaries, (list, tuple)) or any(
-                type(index) is not int for index in boundaries
-            ):
-                raise ValueError("layer_boundaries must be an integer list")
-            boundaries = tuple(boundaries)
-        return cls(
-            enabled,
-            virtual_size,
-            boundaries,
-            window,
-            raw.get("enable_early_admission", True),
-            raw.get("enable_prefill_chunk_overlap", False),
-            raw.get("enable_sas_metadata_reuse", False),
-            raw.get("enable_prefill_pair_balance", False),
-            raw.get("enable_decode_sas_metadata_reuse", False),
-            raw.get("enable_round_slot_scheduling", False),
-            raw.get("enable_single_decode_pad_split", False),
-            raw.get("enable_native_decode_stagger", False),
-            raw.get("enable_pd_cpu_prepare", False),
-        )
+        return cls(**raw)
 
 
 @dataclass(frozen=True)
@@ -271,13 +210,12 @@ def validate_sawtooth_capabilities(
     ):
         if getattr(parallel, field, 1) > 1:
             unsupported.append(label)
-    if getattr(parallel, "prefill_context_parallel_size", 1) > 1:
-        if (
-            parallel.prefill_context_parallel_size not in (4, 8)
-            or parallel.tensor_parallel_size != 1
-            or parallel.pipeline_parallel_size != 2
-        ):
-            unsupported.append("PCP outside PP2/PCP4-or-8/TP1")
+    if getattr(parallel, "prefill_context_parallel_size", 1) > 1 and (
+        parallel.prefill_context_parallel_size not in (4, 8)
+        or parallel.tensor_parallel_size != 1
+        or parallel.pipeline_parallel_size != 2
+    ):
+        unsupported.append("PCP outside PP2/PCP4-or-8/TP1")
     if getattr(parallel, "enable_dbo", False):
         unsupported.append("DBO")
     for field, label in (

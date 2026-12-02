@@ -40,6 +40,7 @@ from vllm.distributed.aux_output_connector.worker import (
     get_aux_output_connector,
 )
 from vllm.distributed.parallel_state import get_dcp_group, get_pp_group
+from vllm.distributed.pp_config import PPTransportConfig
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
@@ -329,6 +330,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_num_reqs=self.max_num_reqs,
                 num_speculative_steps=self.num_speculative_steps,
                 device=self.device,
+                pack_samples=PPTransportConfig.from_vllm_config(
+                    vllm_config
+                ).pack_samples,
             )
 
         # Samplers and decode_query_len created in load_model() after
@@ -1789,9 +1793,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         split_graph_size = scheduler_output.sawtooth_decode_graph_size
         if split_graph_size and (
-            dummy_run or is_profile or uniform_tok_count != 1
-            or batch_req_state is None or batch_req_state.has_prefill
-            or num_reqs > split_graph_size or self.dp_size != 1
+            dummy_run
+            or is_profile
+            or uniform_tok_count != 1
+            or batch_req_state is None
+            or batch_req_state.has_prefill
+            or num_reqs > split_graph_size
+            or self.dp_size != 1
         ):
             raise RuntimeError("Invalid padded decode split graph dispatch")
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
