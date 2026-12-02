@@ -262,7 +262,6 @@ class EngineCore:
         )
         self.async_scheduling = vllm_config.scheduler_config.async_scheduling
 
-        from vllm.distributed.sawtooth import is_sawtooth_enabled
 
         self.sawtooth_engine = None
         if is_sawtooth_enabled(vllm_config):
