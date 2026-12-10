@@ -1397,8 +1397,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         # batch_idx -> req_id
-        cpu_plan = get_cpu_input_plan(scheduler_output)
-        if cpu_plan is not None and self.decode_query_len == 1:
+        cpu_plan = get_cpu_input_plan(scheduler_output, self.decode_query_len)
+        if cpu_plan is not None:
             req_ids = list(cpu_plan[0])
             num_scheduled_tokens = np.asarray(cpu_plan[1], dtype=np.int32)
         else:

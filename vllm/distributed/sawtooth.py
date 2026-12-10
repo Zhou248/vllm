@@ -29,11 +29,27 @@ class SawtoothConfig:
     enable_single_decode_pad_split: bool = False
     enable_native_decode_stagger: bool = False
     enable_pd_cpu_prepare: bool = False
+    enable_spec_decode_submit_ahead: bool = False
+    enable_spec_decode_two_cohorts: bool = False
+    enable_native_spec_async: bool = False
+    enable_spec_decode_pd_overlap: bool = False
 
     def __post_init__(self) -> None:
         for field in fields(self):
             if field.type is bool and type(getattr(self, field.name)) is not bool:
                 raise ValueError(f"{field.name} must be a boolean")
+        if self.enable_spec_decode_pd_overlap and (
+            not self.enable_native_spec_async
+            or not self.enable_spec_decode_submit_ahead
+        ):
+            raise ValueError("PD overlap requires native spec async and submit ahead")
+        if self.enable_native_spec_async and (
+            not self.enable_native_decode_stagger
+            or not self.enable_round_slot_scheduling
+            or not self.enable_prefill_chunk_overlap
+            or self.enable_spec_decode_two_cohorts
+        ):
+            raise ValueError("Native spec async needs stagger, round slots and versioned chunk overlap; no cohort cap")
         if self.enable_single_decode_pad_split and self.enable_native_decode_stagger:
             raise ValueError("Choose pad split or native stagger, not both")
         if type(self.virtual_size) is not int or self.virtual_size < 1:
@@ -188,8 +204,8 @@ def validate_sawtooth_capabilities(
         architectures = getattr(getattr(model, "hf_config", None), "architectures", ())
         if getattr(spec, "method", None) != "dspark":
             unsupported.append("speculative decoding other than DSpark")
-        if "DeepseekV4ForCausalLM" not in architectures:
-            unsupported.append("DSpark without the DeepSeek V4 stage adapter")
+        if not {"DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM"}.intersection(architectures):
+            unsupported.append("DSpark without the DeepSeek V4/V4.1 stage adapter")
         if (
             vllm_config.parallel_config.pipeline_parallel_size != 2
             or config.virtual_size != 2
@@ -248,8 +264,6 @@ def validate_sawtooth_capabilities(
             "DeepseekV41ForCausalLM",
         }
         if architectures and "DeepseekV41ForCausalLM" in architectures:
-            if spec is not None:
-                unsupported.append("DeepSeek V4.1 speculative sawtooth carry")
             if parallel.pipeline_parallel_size != 2 or config.virtual_size != 2:
                 unsupported.append("DeepSeek V4.1 outside PP2 with two virtual rounds")
         if not architectures or not supported.intersection(architectures):

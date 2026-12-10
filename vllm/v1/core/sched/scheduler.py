@@ -127,6 +127,8 @@ class Scheduler(SchedulerInterface):
         self._sawtooth_tail_candidates: dict[str, bool] = {}
         self.sawtooth_allow_early_admission = False
         self.sawtooth_defer_dependent_decode = False
+        self.sawtooth_native_spec_async = False
+        self.sawtooth_spec_decode_only = False
         # Match V2's fixed prefill_len, including output replay after preemption.
         self._sawtooth_prefill_lens: dict[str, int] = {}
         self.sawtooth_request_ledger = SawtoothRequestLedger()
@@ -330,6 +332,12 @@ class Scheduler(SchedulerInterface):
         speculative_config = vllm_config.speculative_config
         self.use_eagle = False
         self.use_eagle_block_drop = False
+        self.sawtooth_spec_prefill_supported = bool(
+            speculative_config is not None
+            and speculative_config.method == "dspark"
+            and not speculative_config.enable_adaptive_verification
+            and not speculative_config.num_speculative_tokens_per_batch_size
+        )
         self.num_spec_tokens = vllm_config.num_speculative_tokens
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
         # DSV41 SWA bounded replay: groups that declare a replay window are rebuilt
@@ -750,13 +758,27 @@ class Scheduler(SchedulerInterface):
     def sawtooth_can_schedule(self, request: Request) -> bool:
         if not request.num_in_flight_tokens:
             return True
-        # Verification can shorten the prior interval. Do not admit a sampled
-        # successor until its accepted length has reached the scheduler.
+        # Verification can shorten the prior interval. The opt-in async path
+        # retains an exact successor lease and rebases only rejected suffixes;
+        # other speculative paths still require host acceptance first.
         if self.num_spec_tokens and not (
             self.sawtooth_request_ledger.can_overlap_prefill(request.request_id)
+            or (
+                self.sawtooth_native_spec_async
+                and self._sawtooth_is_decode(request, 1)
+                and (
+                    self.sawtooth_spec_decode_only
+                    or (
+                        not self.waiting and not self.kv_holding_waiting
+                        and all(self._sawtooth_is_decode(req, 1) for req in self.running)
+                    )
+                )
+                and self.sawtooth_request_ledger.can_overlap_spec(request.request_id)
+            )
         ):
             return False
-        if self.sawtooth_defer_dependent_decode and self._sawtooth_is_decode(
+        if (self.sawtooth_defer_dependent_decode
+                and not self.sawtooth_spec_decode_only) and self._sawtooth_is_decode(
             request, 1
         ):
             # A pending sampled token must not gate an otherwise ready P batch.
@@ -789,6 +811,8 @@ class Scheduler(SchedulerInterface):
         if (
             self._pause_state == PauseState.PAUSED_ALL
             or request.is_finished()
+            or (self.sawtooth_spec_decode_only
+                and not self._sawtooth_is_decode(request, 1))
             or not self.sawtooth_can_schedule(request)
             or step < request.next_decode_eligible_step
             or request.num_computed_tokens
@@ -879,8 +903,10 @@ class Scheduler(SchedulerInterface):
             and not self.scheduler_reserve_full_isl
             and not self.need_mamba_block_aligned_split
             and not self.num_prefill_lookahead
-            and not self.num_lookahead_tokens
-            and not self.num_spec_tokens
+            and (
+                (not self.num_lookahead_tokens and not self.num_spec_tokens)
+                or self.sawtooth_spec_prefill_supported
+            )
             and self.connector is None
             and self.ec_connector is None
             and self.lora_config is None
@@ -897,7 +923,7 @@ class Scheduler(SchedulerInterface):
             return (
                 coordinator.get_num_blocks_to_allocate(
                     request_id=request.request_id,
-                    num_tokens=end,
+                    num_tokens=min(end + self.num_lookahead_tokens, self.max_model_len),
                     new_computed_blocks=blocks,
                     num_encoder_tokens=0,
                     total_computed_tokens=start,
@@ -912,6 +938,12 @@ class Scheduler(SchedulerInterface):
             return 0
         if fits(count):
             return count
+        # Verification/padded APC tails must retain their complete query width.
+        if self.num_spec_tokens and (
+            start >= self._sawtooth_prefill_end(request)
+            or start + count > self._sawtooth_prefill_end(request)
+        ):
+            return 0
         low, high = 0, count
         while low < high:
             mid = (low + high + 1) // 2
@@ -943,7 +975,7 @@ class Scheduler(SchedulerInterface):
             or not self.scheduler_config.enable_chunked_prefill
             or self.need_mamba_block_aligned_split
             or self.num_prefill_lookahead
-            or self.num_spec_tokens
+            or (self.num_spec_tokens and not self.sawtooth_spec_prefill_supported)
             or self.connector is not None
             or self.ec_connector is not None
             or self.lora_config is not None
@@ -987,7 +1019,7 @@ class Scheduler(SchedulerInterface):
                 end = request.num_computed_tokens + count
                 decode_blocks += manager.coordinator.get_num_blocks_to_allocate(
                     request_id=request.request_id,
-                    num_tokens=end,
+                    num_tokens=min(end + self.num_lookahead_tokens, self.max_model_len),
                     new_computed_blocks=manager.empty_kv_cache_blocks.blocks,
                     num_encoder_tokens=0,
                     total_computed_tokens=request.num_computed_tokens,
@@ -1069,7 +1101,7 @@ class Scheduler(SchedulerInterface):
                 target = min(request.num_tokens, self.max_model_len)
             needed = manager.coordinator.get_num_blocks_to_allocate(
                 request_id=request.request_id,
-                num_tokens=target,
+                num_tokens=min(target + self.num_lookahead_tokens, self.max_model_len),
                 new_computed_blocks=blocks,
                 num_encoder_tokens=0,
                 total_computed_tokens=start,
@@ -1098,6 +1130,11 @@ class Scheduler(SchedulerInterface):
         self, request: Request, start: int, count: int, scheduled: dict[str, int]
     ) -> int:
         """Split only an odd final prefill batch with no live partner."""
+        if self.num_spec_tokens and (
+            start >= self._sawtooth_prefill_end(request)
+            or start + count > self._sawtooth_prefill_end(request)
+        ):
+            return count
         if self._sawtooth_pair_prefill_budget is not None:
             if self._sawtooth_is_decode(request, count):
                 return count
@@ -1121,7 +1158,7 @@ class Scheduler(SchedulerInterface):
             or not self.scheduler_config.enable_chunked_prefill
             or self.need_mamba_block_aligned_split
             or self.num_prefill_lookahead
-            or self.num_spec_tokens
+            or (self.num_spec_tokens and not self.sawtooth_spec_prefill_supported)
             or self.connector is not None
             or request.has_encoder_inputs
             or request.use_structured_output
@@ -1249,6 +1286,8 @@ class Scheduler(SchedulerInterface):
                 # Keep all ready Decode requests in one logical batch while
                 # allowing later batches to occupy other in-flight slots.
                 return self.max_num_running_reqs
+        if self.sawtooth_spec_decode_only:
+            return self.max_num_running_reqs
         slots = self.sawtooth_available_batches
         if not self.sawtooth_enabled or slots <= 1:
             return self.max_num_running_reqs
@@ -1353,6 +1392,7 @@ class Scheduler(SchedulerInterface):
         defer_prefills = (
             throttle_prefills and not self.prefill_capacity_bound
         ) and any(not r.is_prefill_chunk for r in self.running)
+        defer_prefills = defer_prefills or self.sawtooth_spec_decode_only
         request_cap = self._sawtooth_request_cap(defer_prefills)
         pair_budget = (
             None
@@ -1576,6 +1616,9 @@ class Scheduler(SchedulerInterface):
                     ):
                         break
 
+                    # An opportunistic decode offer must not evict prompt work.
+                    if self.sawtooth_spec_decode_only:
+                        break
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
                     preemptible = self.running
@@ -1706,7 +1749,8 @@ class Scheduler(SchedulerInterface):
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
         # Next, schedule the WAITING requests.
-        if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+        if (not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL
+                and not self.sawtooth_spec_decode_only):
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
 
@@ -2658,6 +2702,15 @@ class Scheduler(SchedulerInterface):
                     split_tail=self._sawtooth_tail_candidates.get(rid, False),
                     num_speculative_tokens=len(
                         scheduler_output.scheduled_spec_decode_tokens.get(rid, ())
+                    ),
+                    async_spec=bool(
+                        self.sawtooth_native_spec_async
+                        and self._sawtooth_is_decode(self.requests[rid], count)
+                        and count == 1 + len(
+                            scheduler_output.scheduled_spec_decode_tokens.get(rid, ())
+                        )
+                        and not self.requests[rid].use_structured_output
+                        and not self.requests[rid].resumable
                     ),
                 )
                 for rid, count in num_scheduled_tokens.items()

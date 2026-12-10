@@ -3,7 +3,7 @@
 """Control-plane identities for a logical interleaved pipeline step."""
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 
 @dataclass(frozen=True)
@@ -56,9 +56,34 @@ class SawtoothRequestStep:
     token_end: int
     produces_sample: bool
     num_speculative_tokens: int = 0
+    rollback_at_admission: int = 0
+    max_pending_rollback: int = 0
+    async_spec: bool = False
+
+    def rebase(self, actual_start: int, prefill_end: int):
+        if not (
+            self.async_spec
+            and self.token_start - self.max_pending_rollback
+            <= actual_start <= self.token_start
+            and actual_start >= prefill_end
+        ):
+            raise RuntimeError("Unsafe async speculative input position")
+        return replace(
+            self, token_start=actual_start,
+            token_end=actual_start + self.token_end - self.token_start,
+        )
 
     def follows(self, previous: "SawtoothRequestStep") -> bool:
         """Allow only the verified suffix rollback of the exact predecessor."""
+        if self.async_spec and previous.async_spec:
+            correction = self.rollback_at_admission - previous.rollback_at_admission
+            return (
+                self.predecessor == previous.key
+                and 0 <= correction <= (
+                    previous.max_pending_rollback + previous.num_speculative_tokens
+                )
+                and self.token_start == previous.token_end - correction
+            )
         return (
             self.predecessor == previous.key
             and previous.token_end - previous.num_speculative_tokens
@@ -86,6 +111,9 @@ class _RequestSteps:
     tail_enqueued: int = -1
     head_enqueued: int = -1
     tail_split: bool = False
+    rejected_total: int = 0
+    last_settled: SawtoothRequestStep | None = None
+    last_rejected_step: int = -1
     live: deque[SawtoothRequestStep] = field(default_factory=deque)
 
 
@@ -97,6 +125,7 @@ class SawtoothRequestLedger:
         self.next_generation = 0
         self.allow_prefill_overlap = False
         self.max_live_prefill_steps = 2
+        self.allow_spec_overlap = False
 
     def can_advance(self, request_id: str) -> bool:
         state = self.requests.get(request_id)
@@ -104,6 +133,17 @@ class SawtoothRequestLedger:
             state is not None
             and len(state.live) == 1
             and state.tail_enqueued == state.live[-1].step_id
+        )
+
+    def can_overlap_spec(self, request_id: str) -> bool:
+        state = self.requests.get(request_id)
+        return bool(
+            self.allow_spec_overlap
+            and state is not None
+            and len(state.live) == 1
+            and state.live[0].async_spec
+            and state.live[0].produces_sample
+            and state.tail_enqueued == state.live[0].step_id
         )
 
     def can_overlap_prefill(self, request_id: str) -> bool:
@@ -145,6 +185,7 @@ class SawtoothRequestLedger:
         *,
         split_tail=False,
         num_speculative_tokens=0,
+        async_spec=False,
     ):
         if not 0 <= num_speculative_tokens < count:
             raise ValueError("Speculative lease must include a non-draft token")
@@ -160,6 +201,8 @@ class SawtoothRequestLedger:
             raise RuntimeError("Invalid sawtooth request token lease")
         if state.live and not self.can_advance(request_id):
             raise RuntimeError("Sawtooth predecessor has unsent terminal commands")
+        if async_spec and (not self.allow_spec_overlap or not produces_sample):
+            raise RuntimeError("Async speculation requires an enabled sampled lease")
         step = SawtoothRequestStep(
             request_id,
             state.generation,
@@ -168,6 +211,9 @@ class SawtoothRequestLedger:
             start + count,
             produces_sample,
             num_speculative_tokens,
+            state.rejected_total,
+            sum(item.num_speculative_tokens for item in state.live),
+            async_spec,
         )
         state.next_step += 1
         state.scheduled_end = step.token_end
@@ -189,29 +235,49 @@ class SawtoothRequestLedger:
 
     def settle(self, step: SawtoothRequestStep, in_flight_after: int) -> None:
         state = self.requests[step.request_id]
+        correction = state.rejected_total - step.rollback_at_admission
         if (
             not state.live
             or state.live[0] != step
-            or state.completed_end != step.token_start
-            or state.scheduled_end - in_flight_after != step.token_end
+            or correction < 0
+            or correction > step.max_pending_rollback
+            or state.completed_end != step.token_start - correction
+            or state.scheduled_end - in_flight_after != step.token_end - correction
         ):
             raise RuntimeError("Non-contiguous sawtooth request completion")
         state.live.popleft()
-        state.completed_end = step.token_end
+        state.completed_end = step.token_end - correction
+        state.last_settled = step
 
     def reject(self, step: SawtoothRequestStep, num_rejected: int) -> None:
-        """Roll back only a settled draft suffix, before admitting a successor."""
+        """Rebase a settled suffix and its exact, still-owned async successor."""
         state = self.requests[step.request_id]
+        correction = state.rejected_total - step.rollback_at_admission
+        successor = state.live[0] if len(state.live) == 1 else None
+        safe_successor = bool(
+            self.allow_spec_overlap and step.async_spec
+            and successor is not None and successor.async_spec
+            and successor.predecessor == step.key
+            and successor.token_start - (
+                state.rejected_total - successor.rollback_at_admission
+            ) == state.completed_end
+        )
         if (
             not 0 <= num_rejected <= step.num_speculative_tokens
-            or state.live
-            or state.next_step != step.step_id + 1
-            or state.completed_end != step.token_end
-            or state.scheduled_end != step.token_end
+            or state.last_settled != step
+            or state.last_rejected_step >= step.step_id
+            or state.completed_end != step.token_end - correction
+            or (state.live and not safe_successor)
+            or state.next_step != step.step_id + 1 + len(state.live)
+            or state.scheduled_end != state.completed_end + sum(
+                item.token_end - item.token_start for item in state.live
+            )
         ):
             raise RuntimeError("Unsafe sawtooth speculative rollback")
         state.completed_end -= num_rejected
         state.scheduled_end -= num_rejected
+        state.rejected_total += num_rejected
+        state.last_rejected_step = step.step_id
 
     def forget(self, request_id: str) -> None:
         state = self.requests.get(request_id)

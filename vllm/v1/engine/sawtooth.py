@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Bounded interleaved PP dispatch without re-scheduling virtual rounds."""
 
+import logging
 from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -71,10 +72,8 @@ class SawtoothEngine:
         self.execution_queue: deque[tuple[LogicalBatch, SawtoothExecution, Any]] = (
             deque()
         )
-        self.pd_cpu_prepare = (
-            self.plan.config.enable_pd_cpu_prepare
-            and config.speculative_config is None
-        )
+        self.pd_cpu_prepare = self.plan.config.enable_pd_cpu_prepare
+        self.cpu_plan_query_len = getattr(config, "num_speculative_tokens", 0) + 1
         self.decode_split_enabled = self.plan.config.enable_single_decode_pad_split
         self.pending_decode_split = None
         self.decode_split_cohort = False
@@ -93,6 +92,29 @@ class SawtoothEngine:
                     "Single decode pad split requires round slots, DP1, "
                     "captured decode graphs, no speculative decoding or LoRA"
                 )
+        self.submit_ahead = (
+            self.plan.config.enable_spec_decode_submit_ahead
+            and self.round_slot_scheduling
+            and config.speculative_config is not None
+        )
+        self.spec_decode_pd_overlap = self.plan.config.enable_spec_decode_pd_overlap
+        self.native_spec_async = (
+            self.plan.config.enable_native_spec_async
+            and self.round_slot_scheduling
+            and config.speculative_config is not None
+        )
+        if self.native_spec_async:
+            if config.speculative_config.enable_adaptive_verification:
+                raise ValueError("Native spec async does not support adaptive verification")
+            self.core.scheduler.sawtooth_native_spec_async = True
+            self.core.scheduler.sawtooth_request_ledger.allow_spec_overlap = True
+        self.two_spec_cohorts = (
+            self.plan.config.enable_spec_decode_two_cohorts
+            and self.round_slot_scheduling
+            and config.speculative_config is not None
+        )
+        self.pending_sample_batch = None
+        self.submit_ahead_heads = self.submit_ahead_tails = self.submit_ahead_offers = 0
         self.next_batch_id = 0
         self.command_seq = 0
         self.phase_limit: int | None = None
@@ -104,7 +126,9 @@ class SawtoothEngine:
         if round_id == 0 and self.pd_cpu_prepare:
             batch.scheduler_output = replace(
                 batch.scheduler_output,
-                sawtooth_cpu_input_plan=build_cpu_input_plan(batch.scheduler_output),
+                sawtooth_cpu_input_plan=build_cpu_input_plan(
+                    batch.scheduler_output, self.cpu_plan_query_len
+                ),
             )
         command = SawtoothExecution(
             batch.batch_id,
@@ -160,6 +184,191 @@ class SawtoothEngine:
         if not valid:
             raise RuntimeError("Mismatched virtual pipeline submission/completion")
 
+    def _pure_spec_decode(self, batch):
+        out = batch.scheduler_output
+        scheduler = self.core.scheduler
+        steps = out.sawtooth_request_steps or {}
+        if not out.num_scheduled_tokens or steps.keys() != out.num_scheduled_tokens.keys():
+            return False
+        for rid, step in steps.items():
+            lease = scheduler.sawtooth_request_ledger.requests.get(rid)
+            prefill_end = scheduler._sawtooth_prefill_lens.get(rid)
+            if (lease is None or step.request_generation != lease.generation
+                    or step not in lease.live or prefill_end is None
+                    or step.token_start < prefill_end):
+                return False
+        return bool(
+            out.sawtooth_has_decode and not out.scheduled_new_reqs
+            and not out.has_structured_output_requests
+            and not out.preempted_req_ids and not out.finished_req_ids
+            and not out.scheduled_encoder_inputs
+            and out.num_scheduled_tokens
+            and all(len(out.scheduled_spec_decode_tokens.get(rid, ())) + 1 == n
+                    for rid, n in out.num_scheduled_tokens.items())
+        )
+
+    def _submit_decode_during_prefill(self, oldest):
+        """Use free command capacity without releasing any logical ownership."""
+        scheduler = self.core.scheduler
+        if (
+            self.controls or self.pending_decode_split is not None
+            or not self._pure_spec_decode(oldest)
+            or any(req.use_structured_output or req.resumable
+                   for req in scheduler.running)
+        ):
+            return
+        for batch in self.active:
+            out = batch.scheduler_output
+            steps = out.sawtooth_request_steps or {}
+            if (
+                steps.keys() != out.num_scheduled_tokens.keys()
+                or out.preempted_req_ids or out.finished_req_ids
+                or out.has_structured_output_requests or out.scheduled_encoder_inputs
+            ):
+                return
+            for rid, step in steps.items():
+                lease = scheduler.sawtooth_request_ledger.requests.get(rid)
+                if (lease is None or step.request_generation != lease.generation
+                        or step not in lease.live):
+                    return
+        previous = scheduler.sawtooth_spec_decode_only
+        previous_early = scheduler.sawtooth_allow_early_admission
+        scheduler.sawtooth_spec_decode_only = True
+        # The pending-sample fast path runs before step() refreshes this flag.
+        # Recompute the same safety condition from the current round queue.
+        scheduler.sawtooth_allow_early_admission = (
+            self.plan.config.enable_early_admission
+            and (not self.rounds or (
+                self.phase_limit is not None
+                and all(b.batch_id > self.phase_limit for b in self.rounds)
+            ))
+        )
+        try:
+            if self.slots and self._can_admit() and any(
+                scheduler._sawtooth_running_tokens(req, scheduler.current_step + 1)
+                for req in scheduler.running
+            ):
+                output = self._schedule()
+                if output.total_num_scheduled_tokens:
+                    if (
+                        output.scheduled_new_reqs or output.preempted_req_ids
+                        or not output.sawtooth_has_decode
+                        or any(
+                            not scheduler._sawtooth_is_decode(scheduler.requests[rid], n)
+                            for rid, n in output.num_scheduled_tokens.items()
+                        )
+                    ):
+                        raise RuntimeError("PD decode offer admitted non-decode work")
+                    self._submit_head(output)
+                    self.submit_ahead_heads += 1
+                    self._record_pd_submission("heads", output)
+                else:
+                    future = self.core.model_executor.execute_model(output, non_block=True)
+                    self.controls.append((output, future))
+                return
+        finally:
+            scheduler.sawtooth_spec_decode_only = previous
+            scheduler.sawtooth_allow_early_admission = previous_early
+        # Frozen pairs and occupied logical slots can block new heads while an
+        # already-admitted independent terminal round is ready. This uses the
+        # same FIFO/disjoint-request rule as the established pure-decode path.
+        if not self.rounds:
+            return
+        batch = self.rounds[0]
+        if (batch is oldest or batch.next_round != self.plan.virtual_size - 1
+                or batch.terminal_future is not None):
+            return
+        ids = batch.scheduler_output.num_scheduled_tokens.keys()
+        for prior in self.active:
+            if prior is batch:
+                break
+            if prior.terminal_future is None or not ids.isdisjoint(
+                    prior.scheduler_output.num_scheduled_tokens):
+                return
+        self.rounds.popleft()
+        self._dispatch(batch, batch.next_round)
+        batch.next_round += 1
+        self.submit_ahead_tails += 1
+        self._record_pd_submission("tails", batch.scheduler_output)
+
+    def _record_pd_submission(self, kind, output):
+        name = "pd_submit_ahead_" + kind
+        count = getattr(self, name, 0) + 1
+        setattr(self, name, count)
+        if count in (1, 8, 32) or count % 256 == 0:
+            logging.getLogger(__name__).info(
+                "DSpark PD overlap: %s=%d requests=%d tokens=%d",
+                kind, count, len(output.num_scheduled_tokens),
+                output.total_num_scheduled_tokens,
+            )
+
+    def _submit_before_sample(self, oldest):
+        """Offer one free physical command slot. Keep every logical lease."""
+        scheduler = self.core.scheduler
+        active_pure = None
+        if getattr(self, "spec_decode_pd_overlap", False):
+            has_prefill = scheduler.sawtooth_has_prefill_candidate(require_eligible=False)
+            if not has_prefill:
+                active_pure = all(self._pure_spec_decode(b) for b in self.active)
+            if has_prefill or not active_pure:
+                self._submit_decode_during_prefill(oldest)
+                return
+        if (self.controls or scheduler.waiting or scheduler.kv_holding_waiting
+                or self.pending_decode_split is not None
+                or not (active_pure if active_pure is not None else
+                        all(self._pure_spec_decode(b) for b in self.active))
+                or scheduler.sawtooth_has_prefill_candidate(require_eligible=False)
+                or any(req.use_structured_output or req.resumable
+                       for req in scheduler.running)):
+            return
+        # Ready requests can enter a new head. The native-style option also
+        # permits an exact dependent successor certified by the token ledger;
+        # worker-side sampling dependencies and pair policy remain in force.
+        if self.slots and self._can_admit() and any(
+            (not req.num_in_flight_tokens or (
+                getattr(self, "native_spec_async", False)
+                and scheduler.sawtooth_can_schedule(req)
+            )) and not req.is_finished()
+            and scheduler._sawtooth_is_decode(req, 1)
+            for req in scheduler.running
+        ):
+            output = self._schedule()
+            if output.total_num_scheduled_tokens:
+                self._submit_head(output)
+                self.submit_ahead_heads += 1
+            else:
+                future = self.core.model_executor.execute_model(output, non_block=True)
+                self.controls.append((output, future))
+            return
+        # A previously admitted head can always issue its own last round
+        # in FIFO order if its lease is independent of older unfinished work.
+        if not self.rounds:
+            return
+        batch = self.rounds[0]
+        if (batch is oldest or batch.next_round != self.plan.virtual_size - 1
+                or batch.terminal_future is not None):
+            return
+        ids = batch.scheduler_output.num_scheduled_tokens.keys()
+        for prior in self.active:
+            if prior is batch:
+                break
+            if prior.terminal_future is None or not ids.isdisjoint(
+                    prior.scheduler_output.num_scheduled_tokens):
+                return
+        self.rounds.popleft()
+        self._dispatch(batch, batch.next_round)
+        batch.next_round += 1
+        self.submit_ahead_tails += 1
+
+    def _submit_head(self, output):
+        slot = self.slots.popleft()
+        self.generations[slot] += 1
+        batch = LogicalBatch(self.next_batch_id, slot, self.generations[slot], output)
+        self.next_batch_id += 1
+        self.active.append(batch)
+        self._dispatch(batch, 0)
+        self.rounds.append(batch)
+
     def _retire_round(self):
         batch, command, future = self.execution_queue[0]
         context = None
@@ -179,7 +388,17 @@ class SawtoothEngine:
                 raise RuntimeError("Out-of-order logical batch retirement")
             # Keep sample publication and logical-state release on the existing
             # terminal path, even though execution capacity is per round.
-            result = self._retire()
+            if (self.submit_ahead and self._pure_spec_decode(batch)
+                    and (self.rounds or self.slots)
+                    and getattr(batch.terminal_future, "can_poll", False)
+                    and (
+                        getattr(self, "native_spec_async", False)
+                        or not batch.terminal_future.poll()
+                    )):
+                self.pending_sample_batch = batch
+                result = (None, True)
+            else:
+                result = self._retire()
         else:
             # Completion is progress; False triggers Core's 1 ms idle backoff.
             result = (None, True)
@@ -228,6 +447,18 @@ class SawtoothEngine:
 
     def _can_admit(self):
         scheduler = self.core.scheduler
+        # Keep two logical decode cohorts on PP2 while retaining the third
+        # physical slot needed to issue a wrap consumer. Existing cohorts
+        # drain normally when the workload transitions from mixed to decode.
+        if (
+            self.two_spec_cohorts
+            and len(self.active) >= self.plan.pipeline_size
+            and not scheduler.waiting
+            and not scheduler.kv_holding_waiting
+            and not scheduler.sawtooth_has_prefill_candidate(require_eligible=False)
+            and all(self._pure_spec_decode(batch) for batch in self.active)
+        ):
+            return False
         if self.pending_decode_split is not None:
             return bool(self.slots)
         if self.decode_split_cohort and self.active:
@@ -362,6 +593,26 @@ class SawtoothEngine:
         return output
 
     def step(self):
+        if self.pending_sample_batch is not None:
+            oldest = self.pending_sample_batch
+            self.pending_sample_batch = None
+            assert self.active[0] is oldest and len(self.execution_queue) < self.capacity
+            seq_before = self.command_seq
+            self._submit_before_sample(oldest)
+            self.submit_ahead_offers += 1
+            if self.submit_ahead_offers in (1, 8, 32) or self.submit_ahead_offers % 256 == 0:
+                sent = self.execution_queue[-1][1] if self.command_seq != seq_before else None
+                logging.getLogger(__name__).info(
+                    "DSpark submit ahead: offers=%d heads=%d tails=%d pending_batch=%d sent=%s",
+                    self.submit_ahead_offers, self.submit_ahead_heads, self.submit_ahead_tails,
+                    oldest.batch_id, sent,
+                )
+            if self.trace.enabled:
+                self.trace.emit("engine.spec_submit_ahead", {
+                    "batch_id": oldest.batch_id, "heads": self.submit_ahead_heads,
+                    "tails": self.submit_ahead_tails,
+                })
+            return self._retire()
         if not self.active and self.pending_decode_split is None:
             self.decode_split_cohort = False
         if self.round_slot_scheduling and len(self.execution_queue) >= self.capacity:
@@ -397,15 +648,7 @@ class SawtoothEngine:
         if self._can_admit():
             output = self._schedule()
             if output.total_num_scheduled_tokens:
-                slot = self.slots.popleft()
-                self.generations[slot] += 1
-                batch = LogicalBatch(
-                    self.next_batch_id, slot, self.generations[slot], output
-                )
-                self.next_batch_id += 1
-                self.active.append(batch)
-                self._dispatch(batch, 0)
-                self.rounds.append(batch)
+                self._submit_head(output)
                 return None, True
             # Empty scheduling can still carry cleanup/preemption notifications.
             # Its result is not a logical GPU completion and must not retire KV.

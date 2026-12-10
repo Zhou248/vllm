@@ -317,7 +317,13 @@ class SchedulerOutput:
     sawtooth_decode_graph_size: int = 0
     # Immutable request order/counts/offsets. Worker indices remain worker-local.
     sawtooth_cpu_input_plan: (
-        tuple[tuple[str, ...], tuple[int, ...], tuple[int, ...]] | None
+        tuple[
+            tuple[str, ...],
+            tuple[int, ...],
+            tuple[int, ...],
+            tuple[int, tuple[int, ...]],
+        ]
+        | None
     ) = None
 
     @classmethod
