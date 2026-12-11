@@ -33,6 +33,7 @@ class SawtoothConfig:
     enable_spec_decode_two_cohorts: bool = False
     enable_native_spec_async: bool = False
     enable_spec_decode_pd_overlap: bool = False
+    enable_dspark_draft_graph: bool = False
 
     def __post_init__(self) -> None:
         for field in fields(self):
@@ -215,8 +216,10 @@ def validate_sawtooth_capabilities(
             getattr(vllm_config, "scheduler_config", None), "async_scheduling", False
         ):
             unsupported.append("DSpark without async scheduling")
-        if not getattr(spec, "enforce_eager", False):
-            unsupported.append("DSpark draft graph capture (set enforce_eager=true)")
+        if not getattr(spec, "enforce_eager", False) and not config.enable_dspark_draft_graph:
+            unsupported.append("DSpark draft graph capture requires enable_dspark_draft_graph")
+        if config.enable_dspark_draft_graph and "DeepseekV41ForCausalLM" not in architectures:
+            unsupported.append("draft graph adapter requires DeepSeek V4.1")
         if getattr(spec, "enable_adaptive_verification", False):
             unsupported.append("DSpark adaptive verification")
     parallel = vllm_config.parallel_config
@@ -320,3 +323,4 @@ class SupportsSawtoothPipeline(Protocol):
     def get_sawtooth_moe_mapping(
         self, group_id: int
     ) -> tuple[tuple[int, int, str], ...]: ...
+
