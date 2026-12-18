@@ -15,7 +15,7 @@ import pytest
 from vllm.lora.request import LoRARequest
 from vllm.v1.request import RequestStatus
 
-from .test_sawtooth_scheduler import result
+from .test_sawtooth_scheduler import result, write_model_config
 from .utils import create_requests, create_scheduler
 
 pytestmark = pytest.mark.cpu_test
@@ -23,21 +23,7 @@ pytestmark = pytest.mark.cpu_test
 
 @pytest.fixture
 def admission_scheduler(tmp_path):
-    config = {
-        "architectures": ["OPTForCausalLM"],
-        "model_type": "opt",
-        "vocab_size": 50304,
-        "hidden_size": 64,
-        "word_embed_proj_dim": 64,
-        "ffn_dim": 128,
-        "num_hidden_layers": 4,
-        "num_attention_heads": 4,
-        "max_position_embeddings": 32768,
-        "bos_token_id": 1,
-        "eos_token_id": 2,
-        "pad_token_id": 0,
-    }
-    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    write_model_config(tmp_path, max_positions=32768)
 
     def build(*, async_scheduling=True, enabled=True, **kwargs):
         sched = create_scheduler(
@@ -790,6 +776,7 @@ def test_pure_decode_refill_preserves_independent_request_cohorts(
         sched.add_request(request)
     prefill = sched.schedule()
     sched.update_from_output(prefill, result(prefill))
+    _stagger_decode_cohorts(sched, requests)
     sched.sawtooth_available_batches = capacity
     first = sched.schedule()
     assert len(first.num_scheduled_tokens) == expected
@@ -808,6 +795,7 @@ def test_pure_decode_cohorts_keep_advancing_across_refills(admission_scheduler):
         sched.add_request(request)
     prefill = sched.schedule()
     sched.update_from_output(prefill, result(prefill))
+    _stagger_decode_cohorts(sched, requests)
     sched.sawtooth_available_batches = 1
     pending = [sched.schedule(), sched.schedule()]
     counts = {request.request_id: 0 for request in requests}
@@ -835,6 +823,7 @@ def test_third_slot_admits_successor_before_old_results_retire(admission_schedul
     sched.sawtooth_mark_head_enqueued(prefill)
     sched.sawtooth_mark_tail_enqueued(prefill)
     sched.update_from_output(prefill, result(prefill))
+    _stagger_decode_cohorts(sched, requests)
     sched.sawtooth_available_batches = 3
     first = sched.schedule()
     sched.sawtooth_available_batches = 2
@@ -1969,3 +1958,24 @@ def test_decode_empty_partner_closes_pair_and_prefill_drains(admission_scheduler
     assert prompt.num_output_tokens == 1
     assert not sched.sawtooth_request_ledger.requests
     assert len(engine.slots) == 3
+
+
+def _stagger_decode_cohorts(sched, requests):
+    # Reproduce two consecutive prompt completions. Free slots alone do not
+    # force a split when all requests become eligible on the same step.
+    sched.sawtooth_native_decode_stagger = True
+    sched.decode_stagger = 2
+    for i, request in enumerate(requests):
+        request.next_decode_eligible_step = sched.current_step + 1 + i % 2
+
+
+def test_all_ready_without_stagger_uses_one_logical_batch(admission_scheduler):
+    sched = admission_scheduler(max_num_seqs=8)
+    sched.sawtooth_pipeline_capacity = 3
+    requests = create_requests(4, num_tokens=8, max_tokens=32)
+    for request in requests:
+        sched.add_request(request)
+    prefill = sched.schedule()
+    sched.update_from_output(prefill, result(prefill))
+    sched.sawtooth_available_batches = 3
+    assert sched.schedule().num_scheduled_tokens == {r.request_id: 1 for r in requests}

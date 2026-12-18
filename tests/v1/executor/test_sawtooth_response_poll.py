@@ -106,7 +106,7 @@ def test_poll_preserves_failed_future_and_legacy_blocking_result():
     def fail():
         raise error
     first = FutureWrapper(pending, fail, poll_response=fail)
-    second = FutureWrapper(pending, lambda: 2)
+    second = FutureWrapper(pending, lambda: 2, response_ready=lambda: False)
     assert first.poll()
     with pytest.raises(RuntimeError) as caught:
         first.result()

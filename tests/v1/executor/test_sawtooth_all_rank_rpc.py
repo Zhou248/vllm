@@ -209,6 +209,9 @@ def test_nonreply_async_output_failure_reaches_executor():
     future = executor.sample_tokens(None, non_block=True)
 
     class FailedCopy(AsyncModelRunnerOutput):
+        def get_kv_connector_output(self):
+            return None
+
         def get_output(self):
             raise RuntimeError("rank5 async copy failed")
 
@@ -354,3 +357,40 @@ def test_sync_feature_off_still_enqueues_response_directly():
     worker.handle_output(original)
     assert queued_responses == [(WorkerProc.ResponseStatus.SUCCESS, original)]
     assert not hasattr(worker, "async_output_queue")
+
+
+@pytest.mark.parametrize("fault_tolerant", [False, True])
+@pytest.mark.parametrize("with_kv", [False, True])
+def test_shared_collector_preserves_native_failure_and_kv_output(
+    fault_tolerant, with_kv
+):
+    from vllm.config import ParallelConfig, VllmConfig
+    from vllm.v1.outputs import KVConnectorOutput
+
+    executor, reads = executor_fixture(enabled=False)
+    executor.vllm_config = VllmConfig(
+        parallel_config=ParallelConfig(enable_fault_tolerance=fault_tolerant)
+    )
+    aggregator = Mock()
+    values = [EMPTY_MODEL_RUNNER_OUTPUT] * 8
+    kv = KVConnectorOutput()
+    status = WorkerProc.ResponseStatus
+    for rank, value in enumerate(values):
+        if rank == 0:
+            value = kv if with_kv else "native failure"
+            result_status = status.FAILURE_WITH_KV_OUTPUT if with_kv else status.FAILURE
+        else:
+            result_status = status.SUCCESS
+        executor.response_mqs[rank].enqueue((result_status, value))
+    future = executor.collective_rpc(
+        "execute_model", non_block=True, kv_output_aggregator=aggregator
+    )
+    with pytest.raises(RuntimeError):
+        future.result()
+    assert reads == (list(range(8)) if fault_tolerant else [0])
+    assert executor._sawtooth_failure is None
+    assert not executor.is_failed
+    if fault_tolerant and with_kv:
+        aggregator.ft_defer_kv_connector_outputs.assert_called_once_with([kv])
+    else:
+        aggregator.ft_defer_kv_connector_outputs.assert_not_called()

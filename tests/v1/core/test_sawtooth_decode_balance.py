@@ -16,6 +16,7 @@ def make_scheduler():
     # Keep production readiness and KV cost checks. Only fake the storage.
     s = Scheduler.__new__(Scheduler)
     s._balance_plain_decode = True
+    s._decode_graph_caps = ()
     s.sawtooth_enabled = True
     s.sawtooth_balance_prefill_pairs = True
     s.sawtooth_pipeline_capacity = 3

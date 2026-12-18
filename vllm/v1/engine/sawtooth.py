@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Bounded interleaved PP dispatch without re-scheduling virtual rounds."""
 
-import logging
 from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -114,7 +113,7 @@ class SawtoothEngine:
             and config.speculative_config is not None
         )
         self.pending_sample_batch = None
-        self.submit_ahead_heads = self.submit_ahead_tails = self.submit_ahead_offers = 0
+        self.submit_ahead_heads = self.submit_ahead_tails = 0
         self.next_batch_id = 0
         self.command_seq = 0
         self.phase_limit: int | None = None
@@ -184,181 +183,194 @@ class SawtoothEngine:
         if not valid:
             raise RuntimeError("Mismatched virtual pipeline submission/completion")
 
+    def _owns_request_steps(self, output):
+        steps = output.sawtooth_request_steps or {}
+        if steps.keys() != output.num_scheduled_tokens.keys():
+            return False
+        ledger = self.core.scheduler.sawtooth_request_ledger
+        return all(
+            (lease := ledger.requests.get(rid)) is not None
+            and step.request_generation == lease.generation
+            and step in lease.live
+            for rid, step in steps.items()
+        )
+
     def _pure_spec_decode(self, batch):
         out = batch.scheduler_output
-        scheduler = self.core.scheduler
-        steps = out.sawtooth_request_steps or {}
-        if not out.num_scheduled_tokens or steps.keys() != out.num_scheduled_tokens.keys():
-            return False
-        for rid, step in steps.items():
-            lease = scheduler.sawtooth_request_ledger.requests.get(rid)
-            prefill_end = scheduler._sawtooth_prefill_lens.get(rid)
-            if (lease is None or step.request_generation != lease.generation
-                    or step not in lease.live or prefill_end is None
-                    or step.token_start < prefill_end):
-                return False
+        prefill_lens = self.core.scheduler._sawtooth_prefill_lens
         return bool(
-            out.sawtooth_has_decode and not out.scheduled_new_reqs
-            and not out.has_structured_output_requests
-            and not out.preempted_req_ids and not out.finished_req_ids
-            and not out.scheduled_encoder_inputs
-            and out.num_scheduled_tokens
-            and all(len(out.scheduled_spec_decode_tokens.get(rid, ())) + 1 == n
-                    for rid, n in out.num_scheduled_tokens.items())
-        )
-
-    def _submit_decode_during_prefill(self, oldest):
-        """Use free command capacity without releasing any logical ownership."""
-        scheduler = self.core.scheduler
-        if (
-            self.controls or self.pending_decode_split is not None
-            or not self._pure_spec_decode(oldest)
-            or any(req.use_structured_output or req.resumable
-                   for req in scheduler.running)
-        ):
-            return
-        for batch in self.active:
-            out = batch.scheduler_output
-            steps = out.sawtooth_request_steps or {}
-            if (
-                steps.keys() != out.num_scheduled_tokens.keys()
-                or out.preempted_req_ids or out.finished_req_ids
-                or out.has_structured_output_requests or out.scheduled_encoder_inputs
-            ):
-                return
-            for rid, step in steps.items():
-                lease = scheduler.sawtooth_request_ledger.requests.get(rid)
-                if (lease is None or step.request_generation != lease.generation
-                        or step not in lease.live):
-                    return
-        previous = scheduler.sawtooth_spec_decode_only
-        previous_early = scheduler.sawtooth_allow_early_admission
-        scheduler.sawtooth_spec_decode_only = True
-        # The pending-sample fast path runs before step() refreshes this flag.
-        # Recompute the same safety condition from the current round queue.
-        scheduler.sawtooth_allow_early_admission = (
-            self.plan.config.enable_early_admission
-            and (not self.rounds or (
-                self.phase_limit is not None
-                and all(b.batch_id > self.phase_limit for b in self.rounds)
-            ))
-        )
-        try:
-            if self.slots and self._can_admit() and any(
-                scheduler._sawtooth_running_tokens(req, scheduler.current_step + 1)
-                for req in scheduler.running
-            ):
-                output = self._schedule()
-                if output.total_num_scheduled_tokens:
-                    if (
-                        output.scheduled_new_reqs or output.preempted_req_ids
-                        or not output.sawtooth_has_decode
-                        or any(
-                            not scheduler._sawtooth_is_decode(scheduler.requests[rid], n)
-                            for rid, n in output.num_scheduled_tokens.items()
-                        )
-                    ):
-                        raise RuntimeError("PD decode offer admitted non-decode work")
-                    self._submit_head(output)
-                    self.submit_ahead_heads += 1
-                    self._record_pd_submission("heads", output)
-                else:
-                    future = self.core.model_executor.execute_model(output, non_block=True)
-                    self.controls.append((output, future))
-                return
-        finally:
-            scheduler.sawtooth_spec_decode_only = previous
-            scheduler.sawtooth_allow_early_admission = previous_early
-        # Frozen pairs and occupied logical slots can block new heads while an
-        # already-admitted independent terminal round is ready. This uses the
-        # same FIFO/disjoint-request rule as the established pure-decode path.
-        if not self.rounds:
-            return
-        batch = self.rounds[0]
-        if (batch is oldest or batch.next_round != self.plan.virtual_size - 1
-                or batch.terminal_future is not None):
-            return
-        ids = batch.scheduler_output.num_scheduled_tokens.keys()
-        for prior in self.active:
-            if prior is batch:
-                break
-            if prior.terminal_future is None or not ids.isdisjoint(
-                    prior.scheduler_output.num_scheduled_tokens):
-                return
-        self.rounds.popleft()
-        self._dispatch(batch, batch.next_round)
-        batch.next_round += 1
-        self.submit_ahead_tails += 1
-        self._record_pd_submission("tails", batch.scheduler_output)
-
-    def _record_pd_submission(self, kind, output):
-        name = "pd_submit_ahead_" + kind
-        count = getattr(self, name, 0) + 1
-        setattr(self, name, count)
-        if count in (1, 8, 32) or count % 256 == 0:
-            logging.getLogger(__name__).info(
-                "DSpark PD overlap: %s=%d requests=%d tokens=%d",
-                kind, count, len(output.num_scheduled_tokens),
-                output.total_num_scheduled_tokens,
+            out.num_scheduled_tokens
+            and self._owns_request_steps(out)
+            and all(
+                (end := prefill_lens.get(rid)) is not None and step.token_start >= end
+                for rid, step in out.sawtooth_request_steps.items()
             )
+            and out.sawtooth_has_decode
+            and not out.scheduled_new_reqs
+            and not out.has_structured_output_requests
+            and not out.preempted_req_ids
+            and not out.finished_req_ids
+            and not out.scheduled_encoder_inputs
+            and all(
+                len(out.scheduled_spec_decode_tokens.get(rid, ())) + 1 == count
+                for rid, count in out.num_scheduled_tokens.items()
+            )
+        )
+
+    def _can_submit_early(self):
+        # Never insert a dependent head before an older ready continuation.
+        return self.plan.config.enable_early_admission and (
+            not self.rounds
+            or (
+                self.phase_limit is not None
+                and all(batch.batch_id > self.phase_limit for batch in self.rounds)
+            )
+        )
 
     def _submit_before_sample(self, oldest):
-        """Offer one free physical command slot. Keep every logical lease."""
+        """Offer one command slot without releasing any logical ownership."""
         scheduler = self.core.scheduler
         active_pure = None
+        mixed = False
         if getattr(self, "spec_decode_pd_overlap", False):
-            has_prefill = scheduler.sawtooth_has_prefill_candidate(require_eligible=False)
+            has_prefill = scheduler.sawtooth_has_prefill_candidate(
+                require_eligible=False
+            )
             if not has_prefill:
                 active_pure = all(self._pure_spec_decode(b) for b in self.active)
-            if has_prefill or not active_pure:
-                self._submit_decode_during_prefill(oldest)
-                return
-        if (self.controls or scheduler.waiting or scheduler.kv_holding_waiting
-                or self.pending_decode_split is not None
-                or not (active_pure if active_pure is not None else
-                        all(self._pure_spec_decode(b) for b in self.active))
-                or scheduler.sawtooth_has_prefill_candidate(require_eligible=False)
-                or any(req.use_structured_output or req.resumable
-                       for req in scheduler.running)):
-            return
-        # Ready requests can enter a new head. The native-style option also
-        # permits an exact dependent successor certified by the token ledger;
-        # worker-side sampling dependencies and pair policy remain in force.
-        if self.slots and self._can_admit() and any(
-            (not req.num_in_flight_tokens or (
-                getattr(self, "native_spec_async", False)
-                and scheduler.sawtooth_can_schedule(req)
-            )) and not req.is_finished()
-            and scheduler._sawtooth_is_decode(req, 1)
-            for req in scheduler.running
+            mixed = has_prefill or not active_pure
+        if (
+            self.controls
+            or self.pending_decode_split is not None
+            or any(
+                req.use_structured_output or req.resumable for req in scheduler.running
+            )
         ):
-            output = self._schedule()
-            if output.total_num_scheduled_tokens:
-                self._submit_head(output)
-                self.submit_ahead_heads += 1
-            else:
-                future = self.core.model_executor.execute_model(output, non_block=True)
-                self.controls.append((output, future))
             return
-        # A previously admitted head can always issue its own last round
-        # in FIFO order if its lease is independent of older unfinished work.
+        if mixed:
+            if not self._pure_spec_decode(oldest):
+                return
+            # A decode-only offer must not consume a ready P partner. Let the
+            # normal scheduler admit it together with all eligible D rows.
+            if (
+                has_prefill
+                and getattr(scheduler, "_sawtooth_pair_next_budget", None)
+                and self._unpaired_heads()
+                and scheduler.sawtooth_has_prefill_candidate(require_eligible=True)
+            ):
+                return
+            for batch in self.active:
+                out = batch.scheduler_output
+                if (
+                    not self._owns_request_steps(out)
+                    or out.preempted_req_ids
+                    or out.finished_req_ids
+                    or out.has_structured_output_requests
+                    or out.scheduled_encoder_inputs
+                ):
+                    return
+        elif (
+            scheduler.waiting
+            or scheduler.kv_holding_waiting
+            or not (
+                active_pure
+                if active_pure is not None
+                else all(self._pure_spec_decode(b) for b in self.active)
+            )
+            or scheduler.sawtooth_has_prefill_candidate(require_eligible=False)
+        ):
+            return
+
+        if mixed:
+            previous_only = scheduler.sawtooth_spec_decode_only
+            previous_early = scheduler.sawtooth_allow_early_admission
+        try:
+            if mixed:
+                scheduler.sawtooth_spec_decode_only = True
+                scheduler.sawtooth_allow_early_admission = self._can_submit_early()
+            if (
+                self.slots
+                and self._can_admit()
+                and any(
+                    scheduler._sawtooth_running_tokens(req, scheduler.current_step + 1)
+                    if mixed
+                    else (
+                        (
+                            not req.num_in_flight_tokens
+                            or (
+                                getattr(self, "native_spec_async", False)
+                                and scheduler.sawtooth_can_schedule(req)
+                            )
+                        )
+                        and not req.is_finished()
+                        and scheduler._sawtooth_is_decode(req, 1)
+                    )
+                    for req in scheduler.running
+                )
+            ):
+                output = self._schedule()
+                if (
+                    mixed
+                    and output.total_num_scheduled_tokens
+                    and (
+                        output.scheduled_new_reqs
+                        or output.preempted_req_ids
+                        or not output.sawtooth_has_decode
+                        or any(
+                            not scheduler._sawtooth_is_decode(
+                                scheduler.requests[rid], n
+                            )
+                            for rid, n in output.num_scheduled_tokens.items()
+                        )
+                    )
+                ):
+                    raise RuntimeError("PD decode offer admitted non-decode work")
+                if self._submit_scheduled(output) and self.trace.enabled:
+                    self.submit_ahead_heads += 1
+                return
+        finally:
+            if mixed:
+                scheduler.sawtooth_spec_decode_only = previous_only
+                scheduler.sawtooth_allow_early_admission = previous_early
+
+        # A ready tail uses the same FIFO/disjoint-request rule for P/D and D.
         if not self.rounds:
             return
         batch = self.rounds[0]
-        if (batch is oldest or batch.next_round != self.plan.virtual_size - 1
-                or batch.terminal_future is not None):
+        if (
+            batch is oldest
+            or batch.next_round != self.plan.virtual_size - 1
+            or batch.terminal_future is not None
+        ):
             return
         ids = batch.scheduler_output.num_scheduled_tokens.keys()
         for prior in self.active:
             if prior is batch:
                 break
             if prior.terminal_future is None or not ids.isdisjoint(
-                    prior.scheduler_output.num_scheduled_tokens):
+                prior.scheduler_output.num_scheduled_tokens
+            ):
                 return
+        # The normal step freezes both heads before the first wrap. An
+        # early wrap needs the same boundary before older samples retire.
+        if self._pairs_enabled() and getattr(self, "spec_decode_pd_overlap", False):
+            self._advance_submitted_pair()
+            if self.phase_limit is None:
+                self.phase_limit = self.next_batch_id - 1
         self.rounds.popleft()
         self._dispatch(batch, batch.next_round)
         batch.next_round += 1
-        self.submit_ahead_tails += 1
+        if self.trace.enabled:
+            self.submit_ahead_tails += 1
+
+    def _submit_scheduled(self, output):
+        if output.total_num_scheduled_tokens:
+            self._submit_head(output)
+            return True
+        # Empty schedules still carry cleanup/preemption notifications.
+        future = self.core.model_executor.execute_model(output, non_block=True)
+        self.controls.append((output, future))
+        return False
 
     def _submit_head(self, output):
         slot = self.slots.popleft()
@@ -407,12 +419,22 @@ class SawtoothEngine:
         # Never schedule here: EngineCore must first drain newly arrived input.
         return result
 
-    def _pair_blocks_admission(self):
-        if not (
+    def _pairs_enabled(self):
+        return (
             self.plan.config.enable_prefill_chunk_overlap
             and self.plan.pipeline_size == 2
             and self.plan.virtual_size == 2
-        ):
+        )
+
+    def _unpaired_heads(self):
+        return [
+            batch
+            for batch in self.rounds
+            if self.phase_limit is None or batch.batch_id > self.phase_limit
+        ]
+
+    def _pair_blocks_admission(self):
+        if not (self._pairs_enabled()):
             return False
         # Slot capacity bounds live ownership, not the size of a batch pair.
         # Older frozen tails may still own the third slot while the next two
@@ -422,21 +444,14 @@ class SawtoothEngine:
         ):
             # Finish submitting both tails before admitting the next pair.
             return True
-        pending = [
-            batch
-            for batch in self.rounds
-            if self.phase_limit is None or batch.batch_id > self.phase_limit
-        ]
-        return len(pending) >= 2
+        return len(self._unpaired_heads()) >= 2
 
     def _advance_submitted_pair(self):
         # Host retirement owns KV publication and slot reuse. It need not gate
         # submitting another complete pair after all older tails are already
         # on every worker's FIFO. Request-ledger guards certify successors.
         if not (
-            self.plan.config.enable_prefill_chunk_overlap
-            and self.plan.pipeline_size == 2
-            and self.plan.virtual_size == 2
+            self._pairs_enabled()
             and self.phase_limit is not None
             and len(self.rounds) == 2
             and all(batch.batch_id > self.phase_limit for batch in self.rounds)
@@ -527,25 +542,17 @@ class SawtoothEngine:
         self.core.scheduler.sawtooth_available_batches = len(self.slots)
         # P, PD and D heads all occupy a position in the same execution pair.
         self.core.scheduler.sawtooth_pair_head = (
-            not any(
-                self.phase_limit is None or batch.batch_id > self.phase_limit
-                for batch in self.rounds
-            )
+            not self._unpaired_heads()
             if self.core.scheduler.sawtooth_balance_prefill_pairs
             else None
         )
         # A frozen older cohort may still own slots, but cannot partner a new
         # head. Its FIFO retirement releases room before the new continuation.
         self.core.scheduler.sawtooth_split_prefill_tail = bool(
-            self.plan.config.enable_prefill_chunk_overlap
-            and self.plan.pipeline_size == 2
-            and self.plan.virtual_size == 2
+            self._pairs_enabled()
             and self.capacity >= 2
             and (len(self.slots) >= 2 or self.phase_limit is not None)
-            and not any(
-                self.phase_limit is None or batch.batch_id > self.phase_limit
-                for batch in self.rounds
-            )
+            and not self._unpaired_heads()
         )
         output = self.core.scheduler.schedule(self.core._should_throttle_prefills())
         if (
@@ -596,22 +603,19 @@ class SawtoothEngine:
         if self.pending_sample_batch is not None:
             oldest = self.pending_sample_batch
             self.pending_sample_batch = None
-            assert self.active[0] is oldest and len(self.execution_queue) < self.capacity
-            seq_before = self.command_seq
+            assert (
+                self.active[0] is oldest and len(self.execution_queue) < self.capacity
+            )
             self._submit_before_sample(oldest)
-            self.submit_ahead_offers += 1
-            if self.submit_ahead_offers in (1, 8, 32) or self.submit_ahead_offers % 256 == 0:
-                sent = self.execution_queue[-1][1] if self.command_seq != seq_before else None
-                logging.getLogger(__name__).info(
-                    "DSpark submit ahead: offers=%d heads=%d tails=%d pending_batch=%d sent=%s",
-                    self.submit_ahead_offers, self.submit_ahead_heads, self.submit_ahead_tails,
-                    oldest.batch_id, sent,
-                )
             if self.trace.enabled:
-                self.trace.emit("engine.spec_submit_ahead", {
-                    "batch_id": oldest.batch_id, "heads": self.submit_ahead_heads,
-                    "tails": self.submit_ahead_tails,
-                })
+                self.trace.emit(
+                    "engine.spec_submit_ahead",
+                    {
+                        "batch_id": oldest.batch_id,
+                        "heads": self.submit_ahead_heads,
+                        "tails": self.submit_ahead_tails,
+                    },
+                )
             return self._retire()
         if not self.active and self.pending_decode_split is None:
             self.decode_split_cohort = False
@@ -623,16 +627,7 @@ class SawtoothEngine:
             ledger.max_live_prefill_steps = self.capacity
         # An early dependent head must not insert a sample wait ahead of older
         # ready continuations.
-        self.core.scheduler.sawtooth_allow_early_admission = (
-            self.plan.config.enable_early_admission
-            and (
-                not self.rounds
-                or (
-                    self.phase_limit is not None
-                    and all(batch.batch_id > self.phase_limit for batch in self.rounds)
-                )
-            )
-        )
+        self.core.scheduler.sawtooth_allow_early_admission = self._can_submit_early()
         if self.controls and self.controls[0][1].done():
             return self._retire_control()
 
@@ -645,15 +640,8 @@ class SawtoothEngine:
             and scheduler.sawtooth_has_prefill_candidate(require_eligible=True)
         )
 
-        if self._can_admit():
-            output = self._schedule()
-            if output.total_num_scheduled_tokens:
-                self._submit_head(output)
-                return None, True
-            # Empty scheduling can still carry cleanup/preemption notifications.
-            # Its result is not a logical GPU completion and must not retire KV.
-            future = self.core.model_executor.execute_model(output, non_block=True)
-            self.controls.append((output, future))
+        if self._can_admit() and self._submit_scheduled(self._schedule()):
+            return None, True
 
         self._advance_submitted_pair()
         if self.phase_limit is None and self.rounds:
@@ -687,9 +675,7 @@ class SawtoothEngine:
             if (
                 self.slots
                 and not self.controls
-                and self.plan.config.enable_prefill_chunk_overlap
-                and self.plan.pipeline_size == 2
-                and self.plan.virtual_size == 2
+                and self._pairs_enabled()
                 and all(
                     not batch.scheduler_output.sawtooth_has_decode
                     for batch in self.active

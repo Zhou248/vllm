@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
 import time
-
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
@@ -11,7 +10,6 @@ from typing import Any
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
-
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
     ECConnectorMetadata,
@@ -105,6 +103,9 @@ class Scheduler(SchedulerInterface):
     ) -> None:
         self.vllm_config = vllm_config
         self.sawtooth_enabled = is_sawtooth_enabled(vllm_config)
+        # Completed requests can still own a runner index until the async
+        # successor retires. They are no longer counted in self.running.
+        self._sawtooth_retiring: set[str] = set()
         self.sawtooth_native_decode_stagger = (
             self.sawtooth_enabled
             and SawtoothConfig.from_vllm_config(
@@ -121,7 +122,6 @@ class Scheduler(SchedulerInterface):
         self.sawtooth_balance_prefill_pairs = False
         self._sawtooth_pair_next_budget: int | None = None
         self._sawtooth_pair_candidate: int | None = None
-        self._pd_next = None
         self._sawtooth_pair_budget_active = False
         self._sawtooth_pair_prefill_budget: int | None = None
         # Per-schedule decisions: split this tail, or reserve its other partner.
@@ -346,10 +346,34 @@ class Scheduler(SchedulerInterface):
             and self.parallel_config.pipeline_parallel_size == 2
             and self.parallel_config.data_parallel_size == 1
             and self.pcp_world_size > 1
-            and SawtoothConfig.from_vllm_config(
-                vllm_config
-            ).enable_round_slot_scheduling
+            and SawtoothConfig.from_vllm_config(vllm_config).enable_round_slot_scheduling
         )
+        self._decode_graph_caps = ()
+        self._phase_measured_cost = (
+            self.sawtooth_enabled and self.sawtooth_spec_prefill_supported
+            and getattr(getattr(vllm_config.model_config, "hf_text_config", None),
+                        "num_hidden_layers", None) == 40
+            and SawtoothConfig.from_vllm_config(vllm_config).layer_boundaries == (0, 10, 20, 32, 40)
+        )
+        if self._balance_plain_decode and self.parallel_config.pcp_shard_decode_requests:
+            sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
+            if not vllm_config.model_config.enforce_eager:
+                # One query row per request, decoded on one PCP owner.
+                self._decode_graph_caps = tuple(sorted({
+                    min(rows * self.pcp_world_size, self.max_num_running_reqs)
+                    for rows in sizes if rows > 0
+                }))
+        elif (
+            self.sawtooth_native_decode_stagger
+            and self.sawtooth_spec_prefill_supported
+            and self.parallel_config.pipeline_parallel_size == 2
+            and self.parallel_config.data_parallel_size == 1
+            and self.pcp_world_size > 1
+            and self.parallel_config.pcp_shard_decode_requests
+            and not vllm_config.model_config.enforce_eager
+            and SawtoothConfig.from_vllm_config(vllm_config).enable_round_slot_scheduling
+        ):
+            self._decode_graph_caps = self._spec_decode_graph_caps(vllm_config)
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
         # DSV41 SWA bounded replay: groups that declare a replay window are rebuilt
         # after a prefix hit by recomputing its trailing tokens. One window
@@ -769,6 +793,31 @@ class Scheduler(SchedulerInterface):
     def sawtooth_can_schedule(self, request: Request) -> bool:
         if not request.num_in_flight_tokens:
             return True
+        # A PP2 verification successor may share a prompt batch only after
+        # its full-width producer's tail has entered the FIFO. Keep the
+        # producer event, token lease and the worker position snapshot.
+        pd_successor = (
+            self.sawtooth_defer_dependent_decode
+            and not self.sawtooth_spec_decode_only
+            and self.sawtooth_native_spec_async
+            and self.sawtooth_native_decode_stagger
+            and self.sawtooth_allow_early_admission
+            and self.decode_stagger == 2
+            and self.parallel_config.pipeline_parallel_size == 2
+            and self.pcp_world_size > 1
+            and self.num_spec_tokens > 0
+            and request.num_in_flight_tokens == self.num_spec_tokens + 1
+            and request.num_output_placeholders == self.num_spec_tokens + 1
+            and len(request.spec_token_ids) == self.num_spec_tokens
+            and self.current_step >= request.next_decode_eligible_step
+            and self._sawtooth_is_decode(request, 1)
+            and not request.is_prefill_chunk
+            and not request.use_structured_output
+            and not request.resumable
+            and not request.mm_features
+            and not request.num_stale_output_tokens
+            and self.sawtooth_request_ledger.can_overlap_spec(request.request_id)
+        )
         # Verification can shorten the prior interval. The opt-in async path
         # retains an exact successor lease and rebases only rejected suffixes;
         # other speculative paths still require host acceptance first.
@@ -779,6 +828,7 @@ class Scheduler(SchedulerInterface):
                 and self._sawtooth_is_decode(request, 1)
                 and (
                     self.sawtooth_spec_decode_only
+                    or pd_successor
                     or (
                         not self.waiting and not self.kv_holding_waiting
                         and all(self._sawtooth_is_decode(req, 1) for req in self.running)
@@ -788,7 +838,7 @@ class Scheduler(SchedulerInterface):
             )
         ):
             return False
-        if (self.sawtooth_defer_dependent_decode
+        if (self.sawtooth_defer_dependent_decode and not pd_successor
                 and not self.sawtooth_spec_decode_only) and self._sawtooth_is_decode(
             request, 1
         ):
@@ -824,8 +874,8 @@ class Scheduler(SchedulerInterface):
             or request.is_finished()
             or (self.sawtooth_spec_decode_only
                 and not self._sawtooth_is_decode(request, 1))
-            or not self.sawtooth_can_schedule(request)
             or step < request.next_decode_eligible_step
+            or not self.sawtooth_can_schedule(request)
             or request.num_computed_tokens
             >= self.max_model_len - self.num_sampled_tokens_per_step
             or (
@@ -853,13 +903,19 @@ class Scheduler(SchedulerInterface):
             and request.num_computed_tokens >= prefill_len
         )
 
+    def _sawtooth_running_candidates(self, step: int, *, defer_prefills: bool = False):
+        for request in self.running:
+            count = self._sawtooth_running_tokens(request, step)
+            if count and not (defer_prefills and request.is_prefill_chunk):
+                yield request, count
+
     def sawtooth_has_decode_candidate(self) -> bool:
         """Read-only hint for the next schedule call, never allocate or promote."""
         return self.sawtooth_enabled and any(
-            self._sawtooth_is_decode(
-                request, self._sawtooth_running_tokens(request, self.current_step + 1)
+            self._sawtooth_is_decode(request, count)
+            for request, count in self._sawtooth_running_candidates(
+                self.current_step + 1
             )
-            for request in self.running
         )
 
     def _sawtooth_waiter_ready(self, request: Request) -> bool:
@@ -878,6 +934,9 @@ class Scheduler(SchedulerInterface):
             return grammar is not None and not isinstance(grammar, Exception)
         return False
 
+    def _sawtooth_worker_limit(self) -> int:
+        return self.max_num_running_reqs - len(self._sawtooth_retiring)
+
     def sawtooth_has_prefill_candidate(self, *, require_eligible: bool = False) -> bool:
         """A waiting P may still be blocked; one native admission may try it."""
         if not self.sawtooth_enabled:
@@ -889,59 +948,100 @@ class Scheduler(SchedulerInterface):
                 return True
             if require_eligible and (
                 len(self.running) + self.num_waiting_for_streaming_input
-                < self.max_num_running_reqs
+                < self._sawtooth_worker_limit()
             ):
                 for queue in (self.waiting, self.kv_holding_waiting):
                     if any(self._sawtooth_waiter_ready(request) for request in queue):
                         return True
-        for request in self.running:
-            count = self._sawtooth_running_tokens(request, self.current_step + 1)
-            if count and not self._sawtooth_is_decode(request, count):
-                return True
-        return False
+        # Checking whether P exists need not probe every D lease (each
+        # full-width successor can otherwise rescan the whole running list).
+        # Match _sawtooth_running_tokens exactly for positive candidate sizes.
+        if self.num_spec_tokens and self.sawtooth_native_spec_async:
+            for request in self.running:
+                count = (request.num_tokens_with_spec + request.num_output_placeholders
+                         - request.num_computed_tokens)
+                if count > 0 and not self._sawtooth_is_decode(request, count):
+                    if self._sawtooth_running_tokens(request, self.current_step + 1):
+                        return True
+            return False
+        return any(
+            not self._sawtooth_is_decode(request, count)
+            for request, count in self._sawtooth_running_candidates(
+                self.current_step + 1
+            )
+        )
 
     def _sawtooth_is_pair_head(self) -> bool:
         if self.sawtooth_pair_head is not None:
             return self.sawtooth_pair_head
         return self._sawtooth_prefill_batches % 2 == 0
 
-    def _sawtooth_chunk_admission_enabled(self) -> bool:
+    def _sawtooth_prefill_overlap_supported(self, *, pair: bool = False) -> bool:
+        """Shared prerequisites; each admission policy keeps its own guards."""
         return (
             self.sawtooth_enabled
-            and self.sawtooth_balance_prefill_pairs
             and self.sawtooth_request_ledger.allow_prefill_overlap
             and self.scheduler_config.enable_chunked_prefill
-            and not self.scheduler_reserve_full_isl
             and not self.need_mamba_block_aligned_split
-            and not self.num_prefill_lookahead
+            # A fixed DSpark drafter reads only the next known prompt token.
+            # Scope this exception to pair planning, never to KV reclamation.
+            and (
+                not self.num_prefill_lookahead
+                or (
+                    pair
+                    and self.sawtooth_spec_prefill_supported
+                    and self.num_prefill_lookahead == 1
+                    and self.num_spec_tokens > 0
+                    and self.parallel_config.pipeline_parallel_size == 2
+                    and self.parallel_config.data_parallel_size == 1
+                    and self.sawtooth_pair_head is not None
+                    and self.policy == SchedulingPolicy.FCFS
+                    and not self.cache_aware_window
+                    and self.local_prefill_interval == 1
+                    and self.aux_output_connector is None
+                )
+            )
+            and (not self.num_spec_tokens or self.sawtooth_spec_prefill_supported)
+            and self.connector is None
+        )
+
+    def _sawtooth_chunk_admission_enabled(self) -> bool:
+        return (
+            self._sawtooth_prefill_overlap_supported()
+            and self.sawtooth_balance_prefill_pairs
+            and not self.scheduler_reserve_full_isl
             and (
                 (not self.num_lookahead_tokens and not self.num_spec_tokens)
                 or self.sawtooth_spec_prefill_supported
             )
-            and self.connector is None
             and self.ec_connector is None
             and self.lora_config is None
+        )
+
+    def _sawtooth_required_blocks(
+        self, request: Request, start: int, end: int, blocks, **kwargs
+    ) -> int:
+        """Use the allocator's geometry for read-only admission estimates."""
+        return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate(
+            request_id=request.request_id,
+            num_tokens=min(end + self.num_lookahead_tokens, self.max_model_len),
+            new_computed_blocks=blocks,
+            num_encoder_tokens=0,
+            total_computed_tokens=start,
+            num_local_computed_tokens=start,
+            num_tokens_main_model=end,
+            prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+            **kwargs,
         )
 
     def _sawtooth_chunk_kv_limit(
         self, request: Request, start: int, count: int, blocks, free: int
     ) -> int:
         """Find a fitting chunk with the allocator's block geometry."""
-        coordinator = self.kv_cache_manager.coordinator
 
         def fits(tokens: int) -> bool:
-            end = start + tokens
             return (
-                coordinator.get_num_blocks_to_allocate(
-                    request_id=request.request_id,
-                    num_tokens=min(end + self.num_lookahead_tokens, self.max_model_len),
-                    new_computed_blocks=blocks,
-                    num_encoder_tokens=0,
-                    total_computed_tokens=start,
-                    num_local_computed_tokens=start,
-                    num_tokens_main_model=end,
-                    prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
-                )
+                self._sawtooth_required_blocks(request, start, start + tokens, blocks)
                 <= free
             )
 
@@ -972,45 +1072,32 @@ class Scheduler(SchedulerInterface):
         # A resumed V2 worker receives all known tokens, including old outputs.
         return request.num_tokens
 
-    def _sawtooth_required_blocks(
-        self, request: Request, start: int, end: int, blocks
-    ) -> int:
-        return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate(
-            request_id=request.request_id,
-            num_tokens=min(end + self.num_lookahead_tokens, self.max_model_len),
-            new_computed_blocks=blocks,
-            num_encoder_tokens=0,
-            total_computed_tokens=start,
-            num_local_computed_tokens=start,
-            num_tokens_main_model=end,
-            prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
-        )
-
-    def _sawtooth_pd_cut(
-        self, first: int, total: int, limit: int, ready: int, ends: list[int]
-    ) -> int:
+    # Inlined into the scheduler. A forecast is never a claim on a token or a slot.
+    def _sawtooth_pd_cut(self, first, total, limit, ready, ends):
         """Move the P cut only if fewer next-step decode rows would be skewed."""
         from bisect import bisect_right
 
         # A sample on head t can next decode at t+2. Those due on t+1
         # contribute to t+3 instead. A pending sample is never made eligible.
         partner = 0
+        width = self.num_spec_tokens + 1
         for req in self.running:
             if not self._sawtooth_is_decode(req, 1):
                 continue
             due = req.next_decode_eligible_step
+            if self.num_spec_tokens and (
+                req.num_in_flight_tokens or req.num_output_placeholders
+                or len(req.spec_token_ids) != self.num_spec_tokens
+                or req.num_tokens + width >= req.num_prompt_tokens + req.max_tokens
+                or req.num_computed_tokens + width >= self.max_model_len
+            ):
+                # No prediction across an unresolved acceptance or a short tail.
+                return first
             if (
-                req.is_finished()
-                or req.num_stale_output_tokens
-                or req.use_structured_output
-                or req.resumable
-                or req.has_encoder_inputs
-                or req.mm_features
+                req.is_finished() or req.num_stale_output_tokens or req.use_structured_output
+                or req.resumable or req.has_encoder_inputs or req.mm_features
                 or req.num_computed_tokens + 2 >= self.max_model_len
-                or req.num_tokens
-                + req.num_output_placeholders
-                - req.num_computed_tokens
-                != 1
+                or req.num_tokens + req.num_output_placeholders - req.num_computed_tokens != 1
                 or req.num_tokens + req.num_output_placeholders + 1
                 >= req.num_prompt_tokens + req.max_tokens
                 or due not in (self.current_step, self.current_step + 1)
@@ -1023,7 +1110,8 @@ class Scheduler(SchedulerInterface):
         # a row from D on either head, nor reduce the total prompt budget.
         stripe = 2 * self.pcp_world_size
         shift = first // 8
-        low = max(stripe, first - shift, total - (limit + ready - partner))
+        partner_limit = limit + width * (ready - partner)
+        low = max(stripe, first - shift, total - partner_limit)
         high = min(limit, first + shift, total - stripe)
         if low >= high or not low <= first <= high:
             return first
@@ -1054,37 +1142,20 @@ class Scheduler(SchedulerInterface):
                     continue
             if low <= cut <= high and left <= cut < right:
                 best, skew = cut, diff
-        if best != first:
-            hits = getattr(self, "_pd_plan_hits", 0) + 1
-            self._pd_plan_hits = hits
-            if hits == 1 or hits % 64 == 0:
-                logger.info(
-                    "Sawtooth PD plan #%d step=%d P=%d+%d->%d+%d forecast_gap=%d->%d",
-                    hits,
-                    self.current_step,
-                    first,
-                    total - first,
-                    best,
-                    total - best,
-                    abs(delta),
-                    skew,
-                )
         return best
 
-    def _sawtooth_pd_enabled(self) -> bool:
+
+    def _sawtooth_pd_enabled(self):
         return (
             self._balance_plain_decode
             and getattr(self, "decode_stagger", 1) == 2
             and self.sawtooth_pipeline_capacity >= 3
             and self.sawtooth_pair_head is not None
             and self._pause_state == PauseState.UNPAUSED
-            and not self.num_spec_tokens
-            and not self.sawtooth_spec_decode_only
+            and not self.num_spec_tokens and not self.sawtooth_spec_decode_only
             and not self.num_waiting_for_streaming_input
-            and not self.kv_holding_waiting
-            and not self.async_kv_waiting
-            and not self.cache_aware_window
-            and self.local_prefill_interval == 1
+            and not self.kv_holding_waiting and not self.async_kv_waiting
+            and not self.cache_aware_window and self.local_prefill_interval == 1
             and self.aux_output_connector is None
             and self.policy == SchedulingPolicy.FCFS
             and not self.scheduler_config.long_prefill_token_threshold
@@ -1092,7 +1163,8 @@ class Scheduler(SchedulerInterface):
             and len(self.running) + len(self.waiting) >= 2 * self.pcp_world_size
         )
 
-    def _sawtooth_pd_handoff(self, step: int):
+
+    def _sawtooth_pd_handoff(self, step):
         """Forecast the first two pure heads after the last actual P, once.
 
         In mixed batches, dependent D waits behind independent P. On exit
@@ -1107,16 +1179,10 @@ class Scheduler(SchedulerInterface):
             due = r.next_decode_eligible_step
             state = self.sawtooth_request_ledger.requests.get(r.request_id)
             if (
-                state is None
-                or r.status != RequestStatus.RUNNING
-                or r.is_prefill_chunk
-                or not self._sawtooth_is_decode(r, 1)
-                or r.is_finished()
-                or r.num_stale_output_tokens
-                or r.use_structured_output
-                or r.resumable
-                or r.has_encoder_inputs
-                or r.mm_features
+                state is None or r.status != RequestStatus.RUNNING
+                or r.is_prefill_chunk or not self._sawtooth_is_decode(r, 1)
+                or r.is_finished() or r.num_stale_output_tokens or r.use_structured_output
+                or r.resumable or r.has_encoder_inputs or r.mm_features
                 or r.num_computed_tokens + 2 >= self.max_model_len
                 or r.num_tokens + r.num_output_placeholders - r.num_computed_tokens != 1
                 or r.num_tokens + r.num_output_placeholders + 1
@@ -1124,36 +1190,29 @@ class Scheduler(SchedulerInterface):
                 or not step - 1 <= due <= step + 1
             ):
                 return None
-            fingerprint.append(
-                (r.request_id, state.generation, r.num_computed_tokens, due)
-            )
+            fingerprint.append((r.request_id, state.generation, r.num_computed_tokens, due))
             # The previous mixed head can leave independent rows one step
             # overdue. Keep every such row and every new first-D row eligible.
             if due <= step:
                 ready += 1
-                if (
-                    due == step
-                    and r.num_in_flight_tokens <= 1
-                    and (r.num_computed_tokens > self._sawtooth_prefill_end(r))
+                if due == step and r.num_in_flight_tokens <= 1 and (
+                    r.num_computed_tokens > self._sawtooth_prefill_end(r)
                 ):
                     flexible.append(r.request_id)
 
-        excess = ready - (len(fingerprint) + 1) // 2
+        excess = ready - self._decode_graph_pair_cap(len(fingerprint))
         if excess <= 0 or excess > len(flexible):
             return None
         return step, fingerprint, frozenset(flexible[-excess:])
 
-    def _sawtooth_pd_apply(self, cap: int, budget: int) -> frozenset[str] | None:
+
+    def _sawtooth_pd_apply(self, cap, budget):
         """Single-use hint. Revalidate at admission, never change request state."""
         hint, self._pd_next = self._pd_next, None
         n = len(self.running)
         if (
-            hint is None
-            or hint[0] != self.current_step
-            or self.sawtooth_defer_dependent_decode
-            or cap < n
-            or budget < n
-            or n != len(hint[1])
+            hint[0] != self.current_step or self.sawtooth_defer_dependent_decode
+            or cap < n or budget < n or n != len(hint[1])
             or hint != self._sawtooth_pd_handoff(self.current_step)
         ):
             return None
@@ -1170,19 +1229,92 @@ class Scheduler(SchedulerInterface):
             )
             if free < 0:
                 return None
-        hits = getattr(self, "_pd_handoff_hits", 0) + 1
-        self._pd_handoff_hits = hits
-        if hits == 1 or hits % 64 == 0:
-            logger.info(
-                "Sawtooth PD handoff #%d step=%d live=%d held=%d target=%d+%d",
-                hits,
-                self.current_step,
-                n,
-                len(hint[2]),
-                (n + 1) // 2,
-                n // 2,
-            )
         return hint[2]
+
+    _replay_mode = "broad"
+    _phase_measured_cost = False
+
+    def _refill_window(self, limit, available, ends, decode):
+        """Only use productive, already-ready verification pairs.
+
+        Collect a short run of independent APC refills when other requests are
+        near completion. No spins, synthetic rows, reordering, KV reservations
+        or changes to the eligibility and rollback protocol.
+        """
+        if self._replay_mode not in ("window","wave","pair","broad"):
+            return False
+        wide = self._replay_mode in ("wave","pair","broad")
+        double = self._replay_mode == "broad"
+        pcp = self.pcp_world_size
+        q = self.num_spec_tokens + 1
+        if (not self.waiting or self._inflight_prefills or not ends
+                or len(ends) != len(self.waiting) or available != ends[-1]
+                or not self.sawtooth_native_spec_async
+                or not self.sawtooth_native_decode_stagger or self.decode_stagger != 2
+                or not self.sawtooth_spec_prefill_supported or self.num_prefill_lookahead != 1
+                or self.policy != SchedulingPolicy.FCFS or self.connector is not None
+                or self.scheduler_reserve_full_isl or self.sawtooth_pipeline_capacity < 3
+                or self.kv_holding_waiting or self.async_kv_waiting
+                or self.num_waiting_for_streaming_input or not self._decode_graph_caps
+                or len(decode) > self._decode_graph_caps[-1]):
+            return False
+        # Bound both service time and scheduler steps. A new arrival must
+        # never renew the oldest waiter's deadline. Clearing the queue or
+        # cancelling its head cannot transfer an old token or KV lease.
+        pairs, seconds = (12, 0.85) if wide else (6, 0.45)
+        first = self.waiting.peek_request()
+        now = time.monotonic()
+        state = getattr(self, "_refill_window_state", None)
+        if state is not None and state[0] is first:
+            if self.current_step >= state[1] or now >= state[2]:
+                return False
+        else:
+            state = (first, self.current_step + pairs*2, now + seconds)
+        # An extra whole prompt must fit. Stop early if admitting the
+        # queued work now would fill a useful part of an execution pair.
+        prev = 0
+        for req, end in zip(self.waiting, ends):
+            count = end - prev
+            prev = end
+            if (req.status != RequestStatus.WAITING or req.num_preemptions
+                    or req.num_in_flight_tokens or req.num_computed_tokens
+                    or req.num_prompt_tokens < 4*count or req.max_tokens <= 1
+                    or req.use_structured_output or req.resumable or req.has_encoder_inputs
+                    or req.mm_features or req.num_stale_output_tokens or req.is_finished()
+                    or self.sawtooth_request_ledger.has_split_tail(req.request_id)):
+                return False
+        # In two-head mode amortize two eager launches, subject to both budgets.
+        # Never reserve a future prompt or delay beyond the same deadline.
+        if available + max(ends[0], available // len(ends)) > (limit*3//2 if double else limit):
+            return False
+        if not wide and available * 3 >= 2*limit:
+            return False
+        # Predict arrivals conservatively. An estimate cannot authorize
+        # an early token; the original scheduler owns every decision.
+        due = closing = 0
+        for req in self.running:
+            if (req.status != RequestStatus.RUNNING or req.is_prefill_chunk
+                    or not self._sawtooth_is_decode(req,1) or req.is_finished()
+                    or req.num_stale_output_tokens or req.resumable or req.mm_features
+                    or req.use_structured_output or req.has_encoder_inputs
+                    or req.next_decode_eligible_step > self.current_step + 1):
+                return False
+            left = req.max_tokens - req.num_output_tokens
+            if 0 < left <= q * pairs:
+                closing += 1
+            if (req.next_decode_eligible_step == self.current_step + 1
+                    and left > q + req.num_output_placeholders
+                    and req.num_computed_tokens + q < self.max_model_len
+                    and len(req.spec_token_ids) == q-1
+                    and req.num_tokens_with_spec + req.num_output_placeholders - req.num_computed_tokens == q
+                    and (not req.num_in_flight_tokens or (
+                        req.num_in_flight_tokens == req.num_output_placeholders == q
+                        and self.sawtooth_request_ledger.can_overlap_spec(req.request_id)))):
+                due += 1
+        if not closing or not pcp <= due <= self._decode_graph_caps[-1]:
+            return False
+        self._refill_window_state = state
+        return True
 
     def _sawtooth_pair_budget(self, limit: int) -> int | None:
         """Balance prompt tokens across two heads, including mixed P/D pairs.
@@ -1191,15 +1323,9 @@ class Scheduler(SchedulerInterface):
         Normal admission still validates every request, including the partner.
         """
         if (
-            not self.sawtooth_enabled
+            not self._sawtooth_prefill_overlap_supported(pair=True)
             or not self.sawtooth_balance_prefill_pairs
-            or not self.sawtooth_request_ledger.allow_prefill_overlap
             or self._pause_state != PauseState.UNPAUSED
-            or not self.scheduler_config.enable_chunked_prefill
-            or self.need_mamba_block_aligned_split
-            or self.num_prefill_lookahead
-            or (self.num_spec_tokens and not self.sawtooth_spec_prefill_supported)
-            or self.connector is not None
             or self.ec_connector is not None
             or self.lora_config is not None
             or self.scheduler_config.long_prefill_token_threshold
@@ -1209,15 +1335,25 @@ class Scheduler(SchedulerInterface):
         if pair_head and not self.sawtooth_split_prefill_tail:
             return None
 
+        spec_pair = bool(self.num_prefill_lookahead)
+        if spec_pair:
+            # A D-only partner needs no forecast or prefix-cache lookup.
+            if not pair_head:
+                if self._sawtooth_pair_next_budget == 0:
+                    return 0
+                if self._sawtooth_pair_next_budget is None:
+                    return None
+            elif not self.sawtooth_defer_dependent_decode:
+                return None
+
         # Only ready decode candidates reserve room. Their admission still uses
         # the normal token budget; no future sample or arrival is awaited.
-        decode_tokens = sum(
-            count
-            for request in self.running
-            if (count := self._sawtooth_running_tokens(request, self.current_step))
-            and self._sawtooth_is_decode(request, count)
-        )
-        limit = max(0, limit - decode_tokens)
+        decode = [
+            (request, count)
+            for request, count in self._sawtooth_running_candidates(self.current_step)
+            if self._sawtooth_is_decode(request, count)
+        ]
+        limit = max(0, limit - sum(count for _, count in decode))
         if not pair_head:
             if self._sawtooth_pair_next_budget is None:
                 return None
@@ -1227,18 +1363,15 @@ class Scheduler(SchedulerInterface):
 
         manager = self.kv_cache_manager
         decode_blocks = 0
-        if self._sawtooth_chunk_admission_enabled():
-            for request in self.running:
-                count = self._sawtooth_running_tokens(request, self.current_step)
-                if not count or not self._sawtooth_is_decode(request, count):
-                    continue
-                # Match allocate_slots' completed boundary, never the optimistic
-                # boundary still referenced by an in-flight chunk.
-                manager.coordinator.remove_skipped_blocks(
-                    request.request_id,
-                    max(0, request.num_computed_tokens - request.num_in_flight_tokens),
-                    num_prompt_tokens=request.num_prompt_tokens,
-                )
+        if spec_pair or self._sawtooth_chunk_admission_enabled():
+            for request, count in decode:
+                if not spec_pair:
+                    # Only the ordinary chunk allocator reclaims completed KV.
+                    manager.coordinator.remove_skipped_blocks(
+                        request.request_id,
+                        max(0, request.num_computed_tokens - request.num_in_flight_tokens),
+                        num_prompt_tokens=request.num_prompt_tokens,
+                    )
                 end = request.num_computed_tokens + count
                 decode_blocks += self._sawtooth_required_blocks(
                     request,
@@ -1249,7 +1382,7 @@ class Scheduler(SchedulerInterface):
         free = max(0, manager.block_pool.get_num_free_blocks() - decode_blocks)
         available = 0
         waiting_slots = (
-            self.max_num_running_reqs
+            self._sawtooth_worker_limit()
             - len(self.running)
             - self.num_waiting_for_streaming_input
         )
@@ -1257,7 +1390,23 @@ class Scheduler(SchedulerInterface):
         # Drain KV-holding waiters before admitting new requests.
         # Observe the existing FCFS/KV lookahead once. Keep forecast state
         # local to this head, including the APC replay work the worker sees.
-        plan_pd = self.sawtooth_defer_dependent_decode and self._sawtooth_pd_enabled()
+        # Forecast only the cut. Plain decode's one-row hold/release policy
+        # does not apply to speculative leases or their rollback windows.
+        plan_pd = self.sawtooth_defer_dependent_decode and (
+            self._sawtooth_pd_enabled()
+            or (
+                spec_pair
+                and self.sawtooth_native_spec_async
+                and self.sawtooth_native_decode_stagger
+                and self.decode_stagger == 2
+                and self.pcp_world_size > 1
+                and self.sawtooth_pipeline_capacity >= 3
+                and not self.kv_holding_waiting
+                and not self.async_kv_waiting
+                and not self.num_waiting_for_streaming_input
+                and len(self.running) + len(self.waiting) >= 2 * self.pcp_world_size
+            )
+        )
         finish_at = []
         replay_work = 0
         waiting = itertools.chain(self.kv_holding_waiting, self.waiting)
@@ -1265,6 +1414,12 @@ class Scheduler(SchedulerInterface):
             if request.request_id in seen:
                 continue
             seen.add(request.request_id)
+            if spec_pair and (
+                request.has_encoder_inputs or request.mm_features
+                or request.use_structured_output or request.resumable
+                or request.num_stale_output_tokens
+            ):
+                return None
             if (
                 request.is_finished()
                 or request.has_encoder_inputs
@@ -1276,13 +1431,9 @@ class Scheduler(SchedulerInterface):
                 continue
             running = request.status == RequestStatus.RUNNING
             if plan_pd and (
-                request.mm_features
-                or request.max_tokens <= 1
+                request.mm_features or request.max_tokens <= 1
                 or request.status not in (RequestStatus.WAITING, RequestStatus.RUNNING)
-                or (
-                    not running
-                    and (request.num_in_flight_tokens or request.num_computed_tokens)
-                )
+                or (not running and (request.num_in_flight_tokens or request.num_computed_tokens))
             ):
                 plan_pd = False
             blocks = manager.empty_kv_cache_blocks.blocks
@@ -1304,8 +1455,13 @@ class Scheduler(SchedulerInterface):
                     # Read-only lookup: get_computed_blocks also emits cache
                     # events, which must remain tied to real admission.
                     blocks, hit_tokens, _ = manager.coordinator.find_longest_cache_hit(
-                        request.block_hashes, request.num_tokens - 1
+                        request.block_hashes,
+                        request.get_max_cache_hit_length() if spec_pair
+                        else request.num_tokens - 1,
                     )
+                    if spec_pair and 0 < hit_tokens <= self.prefix_replay_tokens:
+                        blocks = manager.empty_kv_cache_blocks.blocks
+                        hit_tokens = 0
                     # Match allocate_slots: retained groups can have hits
                     # beyond the common reusable prefix. Do not count those.
                     if manager.retained_hit_group_ids:
@@ -1320,7 +1476,13 @@ class Scheduler(SchedulerInterface):
                         blocks = tuple(groups)
                     start += hit_tokens
             end = self._sawtooth_prefill_end(request)
-            count = min(max(0, end - start), 2 * limit - available)
+            # APC replay costs input rows but does not grow the adopted hit.
+            replay = (
+                min(start, self.prefix_replay_tokens)
+                if spec_pair and not running and not request.num_computed_tokens
+                else 0
+            )
+            count = min(max(0, end - start + replay), 2 * limit - available)
             if not count:
                 continue
             watermark = manager.watermark_blocks if not running else 0
@@ -1333,22 +1495,14 @@ class Scheduler(SchedulerInterface):
                     break
                 if count < min(end - start, 2 * limit - available):
                     plan_pd = False
-            target = start + count
+            target = start + max(0, count - replay)
             # Honor full-sequence admission for a waiting request. Sum costs
             # conservatively: shared cache hits may be charged more than once.
             full = not running and self.scheduler_reserve_full_isl
             if full:
                 target = min(request.num_tokens, self.max_model_len)
-            needed = manager.coordinator.get_num_blocks_to_allocate(
-                request_id=request.request_id,
-                num_tokens=min(target + self.num_lookahead_tokens, self.max_model_len),
-                new_computed_blocks=blocks,
-                num_encoder_tokens=0,
-                total_computed_tokens=start,
-                num_local_computed_tokens=start,
-                num_tokens_main_model=target,
-                apply_admission_cap=full,
-                prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+            needed = self._sawtooth_required_blocks(
+                request, start, target, blocks, apply_admission_cap=full
             )
             watermark = manager.watermark_blocks if not running else 0
             if needed + watermark > free:
@@ -1358,21 +1512,86 @@ class Scheduler(SchedulerInterface):
             free -= needed
             available += count
             if plan_pd:
-                if not running:
+                if not running and not spec_pair:
                     replay_work += min(start, self.prefix_replay_tokens)
-                if start + count == end:
+                if target == end and (not spec_pair or start + count - replay >= end):
                     finish_at.append(available + replay_work)
             if not running:
                 waiting_slots -= 1
             if available == 2 * limit:
                 break
+        self._replay_offer = (available,len(finish_at),free,limit)
         if available < 2:
             return None
+        # Idle pipeline, single complete cache-hit remainder. If early
+        # admission is safe, do not force a second launch just to pair this
+        # prompt. A later arrival is admitted normally and is never awaited.
+        if (
+            spec_pair and self.sawtooth_allow_early_admission
+            and self.sawtooth_native_spec_async and not self.running
+            and self.sawtooth_available_batches == self.sawtooth_pipeline_capacity
+            and len(self.waiting) == 1 and not self.kv_holding_waiting
+            and not self.async_kv_waiting and not self.num_waiting_for_streaming_input
+            and self.policy == SchedulingPolicy.FCFS and self.connector is None
+            and available <= limit
+        ):
+            lone = self.waiting.peek_request()
+            if (lone.status == RequestStatus.WAITING and not lone.num_preemptions
+                    and not lone.num_in_flight_tokens and not lone.num_computed_tokens
+                    and lone.num_prompt_tokens > available):
+                self._sawtooth_pair_candidate = None
+                return available
+        # On a busy DSpark pair, dividing one fitting refill turns BOTH
+        # full-decode graphs into mixed eager batches. Pack the prompt rows
+        # on the current head, preserving the full-width D partner. This
+        # only changes the forecast: real KV and lease checks still apply.
+        if (
+            spec_pair and plan_pd
+            and (available <= limit or (
+                self._replay_mode == "broad" and available < 2*limit
+                and finish_at and finish_at[-1] == available
+            ))
+            and len(decode) >= 2 * self.pcp_world_size
+            and all(n == self.num_spec_tokens + 1 for _, n in decode)
+            # Require a second independent cohort. This is only a hint;
+            # the partner rechecks every request, including rollbacks.
+            and sum(
+                req.next_decode_eligible_step == self.current_step + 1
+                and not req.is_finished()
+                and self._sawtooth_is_decode(req, 1)
+                for req in self.running
+            ) >= self.pcp_world_size
+        ):
+            if self._refill_window(limit, available, finish_at, decode):
+                self._replay_reason = "use_ready_decode"
+                self._sawtooth_pair_candidate = 0
+                return 0
+            if (self._replay_mode in ("pair","broad")
+                    and len(finish_at) >= 2 and finish_at[-1] == available
+                    and 3*available >= 2*limit):
+                # Minimize the worst head. P edges stay in FCFS order, D
+                # verification rows (including drafts) stay indivisible.
+                q = self.num_spec_tokens + 1
+                ready = len(decode)
+                due = sum(r.next_decode_eligible_step == self.current_step + 1
+                          and not r.is_finished() and self._sawtooth_is_decode(r,1)
+                          for r in self.running)
+                b_limit = min(limit, limit + (ready-due)*q)
+                cut = min((x for x in finish_at[:-1]
+                           if 2*self.pcp_world_size <= x <= limit
+                           and 2*self.pcp_world_size <= available-x <= b_limit),
+                          key=lambda x: abs(2*x-available+(ready-due)*q), default=0)
+                if cut:
+                    self._replay_reason = "independent"
+                    self._sawtooth_pair_candidate = available - cut
+                    return cut
+            if available <= limit:
+                self._replay_reason = "compact"
+                self._sawtooth_pair_candidate = 0
+                return available
         first = min(limit, (available + 1) // 2)
         if plan_pd and finish_at:
-            first = self._sawtooth_pd_cut(
-                first, available, limit, decode_tokens, finish_at
-            )
+            first = self._sawtooth_pd_cut(first, available, limit, len(decode), finish_at)
             # The partner can have fewer ready D rows. Its own scheduling
             # pass still applies min(current_limit, pair_next_budget).
             self._sawtooth_pair_candidate = available - first
@@ -1397,23 +1616,20 @@ class Scheduler(SchedulerInterface):
                 for rid, tokens in scheduled.items()
                 if not self._sawtooth_is_decode(self.requests[rid], tokens)
             )
-            return min(count, max(0, self._sawtooth_pair_prefill_budget - used))
+            cap = min(count, max(0, self._sawtooth_pair_prefill_budget - used))
+            if self.num_prefill_lookahead and cap < count:
+                return self._reserve_prefill_lookahead(request, start, cap)
+            return cap
         if (
-            not self.sawtooth_enabled
+            not self._sawtooth_prefill_overlap_supported()
             or self._sawtooth_pair_budget_active
             or not self.sawtooth_split_prefill_tail
             # Preserve even-numbered heads across cohort boundaries.
             or not self._sawtooth_is_pair_head()
-            or not self.sawtooth_request_ledger.allow_prefill_overlap
             # Preserve normal packing when this batch already contains work.
             # A tail inside a populated batch is not an isolated batch.
             or bool(scheduled)
             or count < 2
-            or not self.scheduler_config.enable_chunked_prefill
-            or self.need_mamba_block_aligned_split
-            or self.num_prefill_lookahead
-            or (self.num_spec_tokens and not self.sawtooth_spec_prefill_supported)
-            or self.connector is not None
             or request.has_encoder_inputs
             or request.use_structured_output
             or request.resumable
@@ -1443,7 +1659,7 @@ class Scheduler(SchedulerInterface):
             and len(self.running)
             + self.num_waiting_for_streaming_input
             + int(request not in self.running)
-            < self.max_num_running_reqs
+            < self._sawtooth_worker_limit()
         ):
             for queue in (self.waiting, self.kv_holding_waiting):
                 for other in queue:
@@ -1516,13 +1732,206 @@ class Scheduler(SchedulerInterface):
             request.request_id, end
         )
 
+    # Inlined as a Scheduler method by build.py. No extra import on the worker.
+    def _spec_decode_graph_caps(self, config: VllmConfig) -> tuple[int, ...]:
+        """Mirror uniform target graph dispatch. Sizes are local requests, not tokens."""
+        from vllm.config.compilation import (
+            CUDAGraphMode,
+            decode_cudagraph_capture_max_tokens,
+            decode_cudagraph_capture_shapes,
+        )
+        cc = config.compilation_config
+        q = self.num_spec_tokens + 1
+        if cc.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
+            return ()
+        shapes = decode_cudagraph_capture_shapes(
+            cc.decode_cudagraph_capture_request_sizes or (),
+            config.get_decode_cudagraph_query_lens(q),
+            decode_cudagraph_capture_max_tokens(cc),
+        )
+        limit = min(self.max_num_running_reqs, self.max_num_scheduled_tokens // q,
+                    self.scheduler_config.max_num_batched_tokens // q)
+        return tuple(sorted({min(local * self.pcp_world_size, limit)
+                             for local, width in shapes if width == q and limit > 0}))
+
+    def _phase_decode_cap(self, cap: int, budget: int, *, in_window: bool) -> int:
+        """Restrict only a confirmed D head. Never issue or move a scheduled row."""
+        if (
+            not self.sawtooth_enabled or not self.sawtooth_native_spec_async
+            or not self.sawtooth_native_decode_stagger or self.decode_stagger != 2
+            or self.sawtooth_pair_head is not True or self.sawtooth_pipeline_capacity < 3
+            or self.pcp_world_size <= 1
+            # Same frozen-cohort condition as PairEngine._schedule. An
+            # already issued head still needs a real slot, never invented here.
+            or (self.sawtooth_available_batches < 2 and not (
+                in_window and self.sawtooth_available_batches == 1
+                and self.sawtooth_split_prefill_tail
+            ))
+            or self.parallel_config.pipeline_parallel_size != 2
+            or self.parallel_config.data_parallel_size != 1
+            or not self.sawtooth_spec_prefill_supported or not self._decode_graph_caps
+            or self.num_prefill_lookahead != 1 or self.sawtooth_spec_decode_only
+            or self._pause_state != PauseState.UNPAUSED or self.policy != SchedulingPolicy.FCFS
+            or self.kv_holding_waiting or self.async_kv_waiting
+            or self.num_waiting_for_streaming_input or self._inflight_prefills
+            or self.connector is not None or self.ec_connector is not None
+            or self.lora_config is not None or self.cache_aware_window
+            or self.aux_output_connector is not None or self.local_prefill_interval != 1
+            or self.scheduler_config.long_prefill_token_threshold
+            or getattr(self, "_pd_next", None) is not None
+            or bool(self.waiting) != in_window
+            or (in_window and self._replay_reason != "use_ready_decode")
+            or (not in_window and self.sawtooth_defer_dependent_decode)
+        ):
+            return cap
+        n = len(self.running)
+        pcp = self.pcp_world_size
+        width = self.num_spec_tokens + 1
+        if n < 2 * pcp or cap < pcp or n > 2 * self._decode_graph_caps[-1]:
+            return cap
+        step = self.current_step
+        ready = sum(r.next_decode_eligible_step <= step for r in self.running)
+        if ready <= (n + 1) // 2 or (in_window and n - ready < pcp):
+            return cap
+        from vllm.v1.core.sched.saw_phase_cost import plan as phase_pair_plan
+        target = phase_pair_plan(
+            self._decode_graph_caps, pcp, width, n, ready, cap,
+            self._phase_measured_cost,
+        )
+        if target is None or target >= cap or max(target, n - target) * width > budget:
+            return cap
+        # No partner spill outside a refill window. Native cadence and
+        # rollback remain authoritative; never shrink a previously issued head.
+        if not in_window and n - target > self._decode_graph_pair_cap(n):
+            return cap
+        found = 0
+        for req in self.running:
+            due = req.next_decode_eligible_step
+            if (req.status != RequestStatus.RUNNING or req.is_finished()
+                    or req.is_prefill_chunk or req.use_structured_output or req.resumable
+                    or req.has_encoder_inputs or req.mm_features or req.num_stale_output_tokens
+                    or not self._sawtooth_is_decode(req, 1)
+                    or due not in (step, step + 1)
+                    or len(req.spec_token_ids) != width - 1
+                    or req.num_tokens_with_spec + req.num_output_placeholders
+                    - req.num_computed_tokens != width
+                    or req.num_computed_tokens + width >= self.max_model_len
+                    or req.num_computed_tokens + width - req.num_output_placeholders
+                    >= req.num_prompt_tokens + req.max_tokens
+                    or self.sawtooth_request_ledger.has_split_tail(req.request_id)):
+                return cap
+            if req.num_in_flight_tokens or req.num_output_placeholders:
+                if (req.num_in_flight_tokens != width or req.num_output_placeholders != width
+                        or not self.sawtooth_allow_early_admission
+                        or not self.sawtooth_request_ledger.can_overlap_spec(req.request_id)):
+                    return cap
+            if due == step:
+                if self._sawtooth_running_tokens(req, step) != width:
+                    return cap
+                found += 1
+        if found != ready:
+            return cap
+        return target
+
+    def _spec_pair_admission(self, live: list[Request]) -> int:
+        # Size only new admissions, never move issued rows across broadcast
+        # slots. The second cohort still passes the normal stagger/lease checks.
+        n = len(live)
+        half = (n + 1) // 2
+        cap = self._decode_graph_pair_cap(n)
+        from bisect import bisect_left
+
+        tiers = self._decode_graph_caps
+        if not tiers or half > tiers[-1]:
+            return half
+        high = tiers[bisect_left(tiers, half)]
+        if cap == half == high:
+            return half
+        q = self.num_spec_tokens + 1
+        if (
+            self.sawtooth_pipeline_capacity < 3
+            or not self.sawtooth_spec_prefill_supported
+            or self.async_kv_waiting or self.num_waiting_for_streaming_input
+            or self.connector is not None or self.ec_connector is not None
+            or self.lora_config is not None or self.policy != SchedulingPolicy.FCFS
+            or self._pause_state != PauseState.UNPAUSED
+            or any(
+                r.is_prefill_chunk or r.num_stale_output_tokens or r.has_encoder_inputs
+                or r.mm_features or len(r.spec_token_ids) != q - 1
+                or r.num_tokens_with_spec + r.num_output_placeholders - r.num_computed_tokens != q
+                or r.num_computed_tokens + q >= self.max_model_len
+                or r.num_computed_tokens + q - r.num_output_placeholders
+                >= r.num_prompt_tokens + r.max_tokens
+                for r in live
+            )
+        ):
+            return half
+        # A ceiling alone cannot shrink an existing stagger. At a
+        # pair boundary, use the smaller graph first if both current cohorts
+        # would otherwise pad to the larger graph. Do not edit an issued
+        # SchedulerOutput, draft state, order, or the eligibility clock.
+        small = n - cap
+        step = self.current_step
+        ready = sum(r.next_decode_eligible_step <= step for r in live)
+        # Preserve an existing unequal partner if it fits the very
+        # same graph capacities. Avoid spilling its last row to a third head.
+        if (self.sawtooth_pair_head is False
+                and cap < ready <= min(high, n - self.pcp_world_size)):
+            return ready
+        if (self.sawtooth_pair_head is True
+                and not self.sawtooth_defer_dependent_decode
+                and not self.sawtooth_spec_decode_only
+                and not self.cache_aware_window
+                and self.aux_output_connector is None
+                and self.local_prefill_interval == 1
+                and len(live) == len(self.running)):
+            if small < ready < cap and all(
+                r.next_decode_eligible_step in (step, step + 1)
+                and r.status == RequestStatus.RUNNING
+                and (r.next_decode_eligible_step > step or (
+                    self._sawtooth_running_tokens(r, step) == q
+                    and (
+                        (not r.num_in_flight_tokens and not r.num_output_placeholders)
+                        or (
+                            # Limit fresh admissions only. The one active producer
+                            # must already own a full-width enqueued tail. Existing
+                            # rollback and live-generation guards still apply.
+                            self.sawtooth_allow_early_admission
+                            and r.num_in_flight_tokens == r.num_output_placeholders == q
+                            and self.sawtooth_request_ledger.can_overlap_spec(r.request_id)
+                        )
+                    )
+                ))
+                for r in live
+            ):
+                # The partner sees the ordinary FCFS queue, including all
+                # skipped rows. No second reduction for an overdue request.
+                return small
+        return cap
+
+    def _decode_graph_pair_cap(self, n: int) -> int:
+        """Minimize total padded rows without increasing the larger graph.
+
+        Only cap new admissions. If multiple splits use the same graphs,
+        prefer the smallest imbalance. Never defer a request to fill a graph.
+        """
+        from bisect import bisect_left
+
+        half = (n + 1) // 2
+        tiers = self._decode_graph_caps
+        if not tiers or n < 2 * self.pcp_world_size or half > tiers[-1]:
+            return half
+        large = tiers[bisect_left(tiers, half)]
+        small = tiers[bisect_left(tiers, max(self.pcp_world_size, n - large))]
+        return max(half, n - small)
+
     def _plain_decode_pair_cap(self, cap: int, budget: int) -> int:
         """Limit only new PP2 admissions. Never split an issued SchedulerOutput."""
         n = len(self.running)
-        half = (n + 1) // 2
+        target = self._decode_graph_pair_cap(n)
         if (
             n < 2 * self.pcp_world_size
-            or half >= cap
+            or target >= cap
             or budget < n
             or self.sawtooth_pipeline_capacity < 3
             or self.sawtooth_pair_head is None
@@ -1544,7 +1953,7 @@ class Scheduler(SchedulerInterface):
         step = self.current_step
         # Steady state: stagger alone bounds this head. Avoid a second
         # eligibility/ledger walk when the cap cannot change the selection.
-        if sum(r.next_decode_eligible_step > step for r in self.running) >= n - half:
+        if sum(r.next_decode_eligible_step > step for r in self.running) >= n - target:
             return cap
 
         # Keep FCFS and native stagger. A row held back at step t can join
@@ -1562,10 +1971,8 @@ class Scheduler(SchedulerInterface):
                 or req.num_stale_output_tokens
                 or req.num_in_flight_tokens > 1
                 or (
-                    req.num_tokens_with_spec
-                    + req.num_output_placeholders
-                    - req.num_computed_tokens
-                    != 1
+                    req.num_tokens_with_spec + req.num_output_placeholders
+                    - req.num_computed_tokens != 1
                 )
                 or req.num_computed_tokens + 1 >= self.max_model_len
                 or req.num_computed_tokens + 2 - req.num_output_placeholders
@@ -1582,7 +1989,7 @@ class Scheduler(SchedulerInterface):
                 and not self.sawtooth_can_schedule(req)
             ):
                 return cap
-        return half
+        return target
 
     def _sawtooth_request_cap(self, defer_prefills: bool) -> int:
         """Leave independent requests for the other free pipeline slots.
@@ -1599,14 +2006,19 @@ class Scheduler(SchedulerInterface):
                 and not (self.waiting or self.kv_holding_waiting)
                 and all(self._sawtooth_is_decode(request, 1) for request in live)
             ):
-                # Extra in-flight slots stage successors, not smaller cohorts.
-                # Include in-flight requests to keep the cap stable on refill.
-                groups = min(
-                    self.parallel_config.pipeline_parallel_size,
-                    self.sawtooth_pipeline_capacity,
-                )
-                # Keep all ready Decode requests in one logical batch while
-                # allowing later batches to occupy other in-flight slots.
+                # Two staggered decode microbatches share the live requests.
+                # Keep all three physical slots, including the wrap consumer.
+                # Never count an ineligible request as runnable or wait for it.
+                if (
+                    self.sawtooth_native_spec_async
+                    and self.sawtooth_native_decode_stagger
+                    and self.decode_stagger == 2
+                    and self.parallel_config.pipeline_parallel_size == 2
+                    and self.pcp_world_size > 1
+                    and len(live) >= 2 * self.pcp_world_size
+                    and not any(r.use_structured_output or r.resumable for r in live)
+                ):
+                    return min(self.max_num_running_reqs, self._spec_pair_admission(live))
                 return self.max_num_running_reqs
         if self.sawtooth_spec_decode_only:
             return self.max_num_running_reqs
@@ -1617,10 +2029,9 @@ class Scheduler(SchedulerInterface):
         eligible = 0
         has_decode = False
         has_prefill = False
-        for request in self.running:
-            count = self._sawtooth_running_tokens(request, self.current_step)
-            if not count or (defer_prefills and request.is_prefill_chunk):
-                continue
+        for request, count in self._sawtooth_running_candidates(
+            self.current_step, defer_prefills=defer_prefills
+        ):
             is_decode = self._sawtooth_is_decode(request, count)
             has_decode |= is_decode
             has_prefill |= not is_decode
@@ -1628,7 +2039,7 @@ class Scheduler(SchedulerInterface):
 
         waiting_capacity = max(
             0,
-            self.max_num_running_reqs
+            self._sawtooth_worker_limit()
             - len(self.running)
             - self.num_waiting_for_streaming_input,
         )
@@ -1663,6 +2074,12 @@ class Scheduler(SchedulerInterface):
         self._sawtooth_pair_budget_active = False
         self._sawtooth_pair_prefill_budget = None
         self.current_step += 1
+        self._replay_offer = None
+        self._replay_reason = "unplanned"
+        if (getattr(self, "_refill_window_state", None) is not None
+                and (not self.waiting or self.waiting.peek_request() is not self._refill_window_state[0])):
+            self._refill_window_state = None
+
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -1721,10 +2138,26 @@ class Scheduler(SchedulerInterface):
             if defer_prefills
             else self._sawtooth_pair_budget(min(token_budget, input_budget))
         )
+        spec_d_only = bool(
+            self.num_spec_tokens and self.num_prefill_lookahead and pair_budget == 0
+        )
+        self._replay_defer = defer_prefills
         if pair_budget is not None:
             self._sawtooth_pair_prefill_budget = pair_budget
-            request_cap = self.max_num_running_reqs
+            if not spec_d_only:
+                request_cap = self.max_num_running_reqs
             self._sawtooth_pair_budget_active = True
+
+        # The request cap was estimated before the refill forecast. A waiting
+        # prompt is compatible with a confirmed D/D window, never with a
+        # speculative forecast alone. Keep the original cap for mixed work.
+        if (self.num_spec_tokens and not defer_prefills
+                and self.sawtooth_pair_head is True
+                and ((spec_d_only and self._replay_reason == "use_ready_decode")
+                     or (not self.waiting and pair_budget is None))):
+            request_cap = self._phase_decode_cap(
+                request_cap, min(token_budget, input_budget), in_window=spec_d_only
+            )
 
         # A zero prefill budget for the partner used to lift the request cap.
         # Keep the prefill policy intact and constrain only plain decode here.
@@ -1814,7 +2247,11 @@ class Scheduler(SchedulerInterface):
                     request, self.current_step
                 )
                 is_decode = self._sawtooth_is_decode(request, candidate_tokens)
-                if not candidate_tokens or (at_request_cap and is_decode):
+                if (
+                    not candidate_tokens
+                    or (at_request_cap and is_decode)
+                    or (spec_d_only and not is_decode)
+                ):
                     req_index += 1
                     continue
             if input_budget <= draft_slots:
@@ -1921,6 +2358,14 @@ class Scheduler(SchedulerInterface):
                 num_scheduled_tokens,
             )
 
+            if (
+                self.sawtooth_enabled and self.num_spec_tokens
+                and self._sawtooth_pair_budget_active and is_decode
+                and num_new_tokens != candidate_tokens
+            ):
+                # Never shorten an issued verification row set for a P cut.
+                req_index += 1
+                continue
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
                 # reasons:
@@ -1962,7 +2407,7 @@ class Scheduler(SchedulerInterface):
                         break
 
                     # An opportunistic decode offer must not evict prompt work.
-                    if self.sawtooth_spec_decode_only:
+                    if self.sawtooth_spec_decode_only or spec_d_only:
                         break
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
@@ -2095,7 +2540,7 @@ class Scheduler(SchedulerInterface):
 
         # Next, schedule the WAITING requests.
         if (not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL
-                and not self.sawtooth_spec_decode_only):
+                and not self.sawtooth_spec_decode_only and not spec_d_only):
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
 
@@ -2120,7 +2565,23 @@ class Scheduler(SchedulerInterface):
 
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
-            while True:
+            active_limit = self.max_num_active_reqs
+            if self.sawtooth_enabled and self._sawtooth_retiring:
+                active_limit = min(active_limit, self._sawtooth_worker_limit())
+                if len(self.running) + self.num_waiting_for_streaming_input >= active_limit:
+                    logger.info_once(
+                        "Sawtooth deferred replacement while a finished request "
+                        "still owns an in-flight runner index"
+                    )
+            # No waiting request can fill a spent P budget. Avoid probing
+            # every queued prefix and changing its replay metadata in vain.
+            waiting_p = None
+            if self.num_prefill_lookahead and pair_budget is not None:
+                waiting_p = pair_budget - sum(
+                    n for rid, n in num_scheduled_tokens.items()
+                    if not self._sawtooth_is_decode(self.requests[rid], n)
+                )
+            while waiting_p is None or waiting_p > 0:
                 at_request_cap = len(num_scheduled_tokens) >= request_cap
                 if at_request_cap and not self._sawtooth_can_pack_prefill_tail(
                     num_scheduled_tokens
@@ -2132,7 +2593,7 @@ class Scheduler(SchedulerInterface):
                 # in `running` but still hold a model-runner request slot.
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
                 loads_only = (
-                    num_running >= self.max_num_active_reqs or token_budget <= 0
+                    num_running >= active_limit or token_budget <= 0
                 )
                 if not loads_only:
                     # Requests holding KV blocks are always drained first, and are
@@ -2704,6 +3165,8 @@ class Scheduler(SchedulerInterface):
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
                 input_budget -= num_new_tokens + draft_slots
+                if waiting_p is not None:
+                    waiting_p -= num_new_tokens
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 self._set_kv_fetch_stage(request, None)
@@ -2775,6 +3238,8 @@ class Scheduler(SchedulerInterface):
         assert token_budget >= 0
         assert input_budget >= 0
         assert len(self.running) <= self.max_num_running_reqs
+        if self.sawtooth_enabled:
+            assert len(self.running) + self.num_waiting_for_streaming_input <= self._sawtooth_worker_limit()
         # Since some requests in the RUNNING queue may not be scheduled in
         # this step, the total number of scheduled requests can be smaller than
         # len(self.running).
@@ -2907,6 +3372,9 @@ class Scheduler(SchedulerInterface):
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             if admission is not None:
                 admission.update(
+                    pair_head=self.sawtooth_pair_head,
+                    prefill_budget=pair_budget,
+                    spec_d_only=spec_d_only,
                     selected=dict(num_scheduled_tokens),
                     selected_kinds={
                         rid: "D"
@@ -4397,6 +4865,7 @@ class Scheduler(SchedulerInterface):
 
         if self.sawtooth_enabled and request.num_in_flight_tokens:
             # Keep worker slots and all KV blocks alive across virtual rounds.
+            self._sawtooth_retiring.add(request.request_id)
             return None, None
 
         if self.aux_output_connector is not None:
@@ -4419,6 +4888,9 @@ class Scheduler(SchedulerInterface):
         self._pending_encoder_input_ids.pop(request.request_id, None)
         request_id = request.request_id
         self.finished_req_ids.add(request_id)
+        if self.sawtooth_enabled:
+            # The runner processes finished_req_ids before new admissions.
+            self._sawtooth_retiring.discard(request_id)
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)
 

@@ -117,7 +117,7 @@ def test_submission_failure_after_pair_advance_does_not_publish_failed_kv(
     batch = next(b for b in engine.active if b.batch_id == failed_batch)
     def fail():
         raise RuntimeError('injected submission failure')
-    batch.command_futures[0][1].response = fail
+    batch.command_futures[0][1].get_response = fail
     engine.step()
     engine.step()
     assert engine.phase_limit == 3

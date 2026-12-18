@@ -77,6 +77,30 @@ class SawtoothConfig:
         unknown = set(raw) - {field.name for field in fields(cls)}
         if unknown:
             raise ValueError(f"Unknown sawtooth_pipeline options: {sorted(unknown)}")
+        if raw == {"enabled": True}:
+            defaults = dict(
+                virtual_size=2,
+                max_live_batches=3,
+                enable_prefill_chunk_overlap=True,
+                enable_sas_metadata_reuse=True,
+                enable_prefill_pair_balance=True,
+                enable_decode_sas_metadata_reuse=True,
+                enable_round_slot_scheduling=True,
+                enable_native_decode_stagger=True,
+                enable_pd_cpu_prepare=True,
+                enable_spec_decode_submit_ahead=True,
+                enable_native_spec_async=True,
+                enable_spec_decode_pd_overlap=True,
+            )
+            raw = defaults | raw
+        spec = getattr(vllm_config, "speculative_config", None)
+        # Derived state: share the native DSpark graph/eager control.
+        raw = dict(raw, enable_dspark_draft_graph=(
+            raw.get("enabled") is True
+            and spec is not None
+            and getattr(spec, "method", None) == "dspark"
+            and not getattr(spec, "enforce_eager", False)
+        ))
         return cls(**raw)
 
 
@@ -216,10 +240,8 @@ def validate_sawtooth_capabilities(
             getattr(vllm_config, "scheduler_config", None), "async_scheduling", False
         ):
             unsupported.append("DSpark without async scheduling")
-        if not getattr(spec, "enforce_eager", False) and not config.enable_dspark_draft_graph:
-            unsupported.append("DSpark draft graph capture requires enable_dspark_draft_graph")
         if config.enable_dspark_draft_graph and "DeepseekV41ForCausalLM" not in architectures:
-            unsupported.append("draft graph adapter requires DeepSeek V4.1")
+            unsupported.append("draft graph capture adapter requires DeepSeek V4.1")
         if getattr(spec, "enable_adaptive_verification", False):
             unsupported.append("DSpark adaptive verification")
     parallel = vllm_config.parallel_config
@@ -323,4 +345,3 @@ class SupportsSawtoothPipeline(Protocol):
     def get_sawtooth_moe_mapping(
         self, group_id: int
     ) -> tuple[tuple[int, int, str], ...]: ...
-

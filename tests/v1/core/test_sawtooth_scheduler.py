@@ -21,8 +21,7 @@ from .utils import create_requests, create_scheduler
 pytestmark = pytest.mark.cpu_test
 
 
-@pytest.fixture(autouse=True)
-def local_model_config(tmp_path, monkeypatch):
+def write_model_config(tmp_path, max_positions=8192):
     """The shared helper needs architecture metadata, never HF network access."""
     config = {
         "architectures": ["OPTForCausalLM"],
@@ -33,12 +32,18 @@ def local_model_config(tmp_path, monkeypatch):
         "ffn_dim": 128,
         "num_hidden_layers": 4,
         "num_attention_heads": 4,
-        "max_position_embeddings": 8192,
+        "max_position_embeddings": max_positions,
         "bos_token_id": 1,
         "eos_token_id": 2,
         "pad_token_id": 0,
     }
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    return str(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def local_model_config(tmp_path, monkeypatch):
+    write_model_config(tmp_path)
     monkeypatch.setattr(
         sys.modules[__name__],
         "create_scheduler",

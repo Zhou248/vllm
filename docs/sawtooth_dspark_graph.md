@@ -14,4 +14,3 @@ three scored repeats after warmup per case, 336 requests, no errors or preemptio
 Total-throughput median gains versus native with draft graphs: 2.6%, 7.4%, 9.6%.
 CC4 TPOT remains 3.5% slower. KV capacity differs between layouts.
 Synthetic performance is not real-sampling correctness validation.
-

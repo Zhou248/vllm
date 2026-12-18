@@ -66,6 +66,9 @@ def test_async_context_matches_rpc_even_for_repeated_none_outputs(
     result = {"req_ids": ["r"], "sampled_token_ids": [[11]]}
 
     class Sample(AsyncModelRunnerOutput):
+        def get_kv_connector_output(self):
+            return None
+
         def get_output(self):
             return result
 
@@ -163,6 +166,9 @@ def test_get_output_failure_keeps_original_failure_response(
     worker, responses = worker_fixture(monkeypatch, trace)
 
     class Sample(AsyncModelRunnerOutput):
+        def get_kv_connector_output(self):
+            return None
+
         def get_output(self):
             raise RuntimeError("copy failed")
 

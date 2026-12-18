@@ -3,13 +3,13 @@
 """CPU control-plane tests with the executor's lazy FIFO response semantics."""
 
 from collections import deque
-from concurrent.futures import Future
 from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
 
 from vllm.v1.engine.sawtooth import SawtoothEngine
+from vllm.v1.executor.multiproc_executor import FutureWrapper as LazyFuture
 from vllm.v1.sawtooth import (
     SawtoothRequestLedger,
     SawtoothRoundCompleted,
@@ -26,25 +26,6 @@ class Output:
     sawtooth_execution: object = None
     sawtooth_request_steps: object = None
     sawtooth_has_decode: bool = False
-
-
-class LazyFuture(Future):
-    """Like Multiproc FutureWrapper, done() itself never reads responses."""
-
-    def __init__(self, queue, response):
-        super().__init__()
-        self.queue = queue
-        self.response = response
-        queue.append(self)
-
-    def result(self, timeout=None):
-        while not self.done():
-            prior = self.queue.popleft()
-            try:
-                prior.set_result(prior.response())
-            except Exception as error:
-                prior.set_exception(error)
-        return super().result(timeout)
 
 
 class Scheduler:

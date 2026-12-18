@@ -7,7 +7,7 @@ import json
 import os
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 
 
@@ -76,6 +76,9 @@ class SawtoothTrace:
             # Diagnostics must neither fail an RPC nor replace its exception.
             self.errors += 1
             self.enabled = False
+
+    def optional_span(self, name, context):
+        return self.span(name, context) if context is not None else nullcontext()
 
     @contextmanager
     def span(self, name, context=None):

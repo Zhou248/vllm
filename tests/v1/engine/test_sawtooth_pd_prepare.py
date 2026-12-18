@@ -42,10 +42,15 @@ def test_stale_plan_does_not_silently_change_request_mapping():
         get_cpu_input_plan(out)
 
 
-def test_speculative_requests_skip_early_plan():
+def test_speculative_requests_validate_width_before_reusing_plan():
     out = output({"a": 8})
     out.scheduled_spec_decode_tokens = {"a": [1] * 7}
-    assert build_cpu_input_plan(out) is None
+    out.sawtooth_cpu_input_plan = build_cpu_input_plan(out, 8)
+    assert get_cpu_input_plan(out, 8) == (("a",), (8,), (0, 8))
+    assert get_cpu_input_plan(out, 6) is None
+    out.scheduled_spec_decode_tokens["a"].pop()
+    with pytest.raises(RuntimeError, match="Stale"):
+        get_cpu_input_plan(out, 8)
 
 
 def test_policy_switches_are_mutually_exclusive_and_strict():

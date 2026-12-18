@@ -12,7 +12,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Sequence, Sized
 from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -128,37 +128,30 @@ class FutureWrapper(Future):
         return self.poll_response is not None
 
     def poll(self) -> bool:
-        """Drain ready responses in FIFO order, stopping at this future.
-
-        A callback may retain already-read ranks while waiting for the rest of
-        that RPC. No later RPC can pass it. Native lazy futures stay blocking.
-        """
-        if not self.can_poll:
-            return self._poll_native()
+        """Drain the native FIFO, retaining partial multi-rank RPC replies."""
         while not self.done():
-            if self.poll_check is not None:
-                # Check our deadline even if an older no-deadline RPC is stuck.
+            if self.can_poll and self.poll_check is not None:
+                # Our deadline still applies behind an older no-deadline RPC.
                 self.poll_check()
             future = self.futures_queue[-1]
-            if not future.can_poll:
+            if self.can_poll and not future.can_poll:
                 return False
-            try:
-                ready, response = future.poll_response()
-            except Exception as error:
-                self.futures_queue.pop()
-                with suppress(InvalidStateError):
-                    future.set_exception(error)
-                continue
-            if not ready:
+            get_response = future.get_response
+            if future.can_poll:
+                try:
+                    ready, response = future.poll_response()
+                except Exception as error:
+                    self.futures_queue.pop()
+                    with suppress(InvalidStateError):
+                        future.set_exception(error)
+                    continue
+                if not ready:
+                    return False
+                get_response = lambda response=response: response
+            elif future.response_ready is not None and not future.response_ready():
                 return False
             self.futures_queue.pop()
-            try:
-                response = future.aggregate(response)
-                with suppress(InvalidStateError):
-                    future.set_result(response)
-            except Exception as error:
-                with suppress(InvalidStateError):
-                    future.set_exception(error)
+            future._wait_for_response(get_response)
         return True
 
     def result(self, timeout=None):
@@ -171,15 +164,6 @@ class FutureWrapper(Future):
             future._wait_for_response()
         return super().result()
 
-    def _poll_native(self) -> bool:
-        while not self.done():
-            future = self.futures_queue[-1]
-            if future.response_ready is not None and not future.response_ready():
-                return False
-            self.futures_queue.pop()
-            future._wait_for_response()
-        return True
-
     def wait_briefly(self, pending: Sized, deadline: float) -> None:
         """Wait for the oldest uncollected response, until `pending` is non-empty
         or time.monotonic() reaches `deadline`. Call after poll() returns False."""
@@ -187,9 +171,9 @@ class FutureWrapper(Future):
         if wait_for_response is not None:
             wait_for_response(pending, deadline)
 
-    def _wait_for_response(self):
+    def _wait_for_response(self, get_response=None):
         try:
-            response = self.aggregate(self.get_response())
+            response = self.aggregate((get_response or self.get_response)())
             with suppress(InvalidStateError):
                 self.set_result(response)
         except Exception as e:
@@ -593,17 +577,33 @@ class MultiprocExecutor(Executor):
         if output_rank is not None:
             response_mqs = (response_mqs[output_rank],)
 
-        if getattr(self, "_sawtooth_enabled", False):
-            return self._sawtooth_response_future(
-                method, args, deadline, response_mqs, output_rank,
-                unique_reply_rank, sawtooth_all_rank, non_block, aggregate,
-            )
+        sawtooth = getattr(self, "_sawtooth_enabled", False)
+        responses = []
+        has_failure = False
 
-        def get_response():
-            responses = []
-            has_failure = False
+        def poison(error):
+            if sawtooth:
+                self._sawtooth_failure = error
+                self.is_failed = True
 
-            for mq in response_mqs:
+        def check_poll():
+            try:
+                if failure := getattr(self, "_sawtooth_failure", None):
+                    raise failure
+                if self.is_failed or getattr(self, "shutting_down", False):
+                    raise RuntimeError("Executor failed or is shutting down.")
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError(f"RPC call to {method} timed out.")
+            except Exception as error:
+                poison(error)
+                raise
+
+        def collect_response(non_blocking=False):
+            nonlocal has_failure
+            for rank in range(len(responses), len(response_mqs)):
+                mq = response_mqs[rank]
+                if non_blocking and not mq.is_ready():
+                    return False, None
                 dequeue_timeout = (
                     None if deadline is None else max(0.0, deadline - time.monotonic())
                 )
@@ -612,6 +612,15 @@ class MultiprocExecutor(Executor):
                 except TimeoutError as e:
                     raise TimeoutError(f"RPC call to {method} timed out.") from e
 
+                if sawtooth and status != WorkerProc.ResponseStatus.SUCCESS:
+                    if sawtooth_all_rank:
+                        raise RuntimeError(
+                            f"Sawtooth {method} rank {rank} failed: {result}"
+                        )
+                    raise RuntimeError(
+                        f"Worker failed with error '{result}', please check the"
+                        " stack trace above for the root cause"
+                    )
                 if status == WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT:
                     if (
                         not self.vllm_config.parallel_config.enable_fault_tolerance
@@ -651,7 +660,24 @@ class MultiprocExecutor(Executor):
 
                 raise RuntimeError("One or more workers failed")
 
-            return responses[0] if output_rank is not None else responses
+            values = responses[0] if output_rank is not None else responses
+            if sawtooth_all_rank:
+                values = self._sawtooth_rpc_result(
+                    method, args, responses, unique_reply_rank
+                )
+            return True, values
+
+        def get_response(non_blocking=False):
+            try:
+                if failure := getattr(self, "_sawtooth_failure", None):
+                    raise failure
+                if non_blocking:
+                    check_poll()
+                result = collect_response(non_blocking)
+                return result if non_blocking else result[1]
+            except Exception as error:
+                poison(error)
+                raise
 
         def wait_for_response(pending: Sized, deadline: float) -> None:
             for mq in response_mqs:
@@ -665,117 +691,41 @@ class MultiprocExecutor(Executor):
             aggregate=aggregate,
             response_ready=lambda: all(mq.readable() for mq in response_mqs),
             wait_for_response=wait_for_response,
+            poll_response=(lambda: get_response(True)) if sawtooth else None,
+            poll_check=check_poll if sawtooth else None,
         )
 
         return future if non_block else future.result()
 
-    def _sawtooth_response_future(
-        self, method, args, deadline, response_mqs, output_rank,
-        unique_reply_rank, sawtooth_all_rank, non_block, aggregate,
-    ):
-        responses = []
-
-        def poison(error):
-            if getattr(self, "_sawtooth_enabled", False):
-                self._sawtooth_failure = error
-                self.is_failed = True
-
-        def check_poll():
-            try:
-                if failure := getattr(self, "_sawtooth_failure", None):
-                    raise failure
-                if self.is_failed or getattr(self, "shutting_down", False):
-                    raise RuntimeError("Executor failed or is shutting down.")
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError(f"RPC call to {method} timed out.")
-            except Exception as error:
-                poison(error)
-                raise
-
-        def read_response(non_blocking=False):
-            # Partial all-rank replies belong to this RPC until it completes.
-            # This also surfaces rank0 failures without waiting for rank1.
-            for rank in range(len(responses), len(response_mqs)):
-                mq = response_mqs[rank]
-                if non_blocking and not mq.is_ready():
-                    return False, None
-                dequeue_timeout = (
-                    None if deadline is None else max(0.0, deadline - time.monotonic())
-                )
-                try:
-                    status, result = mq.dequeue(timeout=dequeue_timeout)
-                except TimeoutError as e:
-                    raise TimeoutError(f"RPC call to {method} timed out.") from e
-                if status != WorkerProc.ResponseStatus.SUCCESS:
-                    if sawtooth_all_rank:
-                        raise RuntimeError(
-                            f"Sawtooth {method} rank {rank} failed: {result}"
-                        )
-                    raise RuntimeError(
-                        f"Worker failed with error '{result}', please check the"
-                        " stack trace above for the root cause"
+    def _sawtooth_rpc_result(self, method, args, responses, unique_reply_rank):
+        """Validate every physical rank before publishing the native reply rank."""
+        command = (
+            getattr(args[0], "sawtooth_execution", None)
+            if method == "execute_model" and args
+            else None
+        )
+        if command is not None:
+            for rank, response in enumerate(responses):
+                if getattr(self, "_sawtooth_round_slots", False):
+                    valid = (
+                        isinstance(response, SawtoothRoundCompleted)
+                        and response.execution == command
                     )
-                responses.append(result)
-            return True, responses[0] if output_rank is not None else responses
-
-        def get_response(non_blocking=False):
-            if failure := getattr(self, "_sawtooth_failure", None):
-                raise failure
-            try:
-                if non_blocking:
-                    check_poll()
-                ready, values = read_response(non_blocking)
-                if not ready:
-                    return False, None
-                if not sawtooth_all_rank:
-                    return True, values
-                command = (
-                    getattr(args[0], "sawtooth_execution", None)
-                    if method == "execute_model" and args
-                    else None
-                )
-                if command is not None:
-                    for rank, response in enumerate(responses):
-                        if getattr(self, "_sawtooth_round_slots", False):
-                            valid = (
-                                isinstance(response, SawtoothRoundCompleted)
-                                and response.execution == command
-                            )
-                        elif command.is_last_round:
-                            valid = response is None
-                        else:
-                            valid = (
-                                isinstance(response, SawtoothRoundSubmitted)
-                                and response.execution == command
-                            )
-                        if not valid:
-                            raise RuntimeError(
-                                "Invalid sawtooth submission from "
-                                f"rank {rank} for command {command.command_seq}"
-                            )
-                # Other ranks may return EMPTY outputs or independently
-                # materialized AsyncModelRunnerOutputs. Only the real physical
-                # output rank (PP2/TP4: rank 4, not rank 7) supplies tokens.
-                reply_rank = (
-                    self.output_rank if unique_reply_rank is None else unique_reply_rank
-                )
-                return True, responses[reply_rank]
-            except Exception as error:
-                # A partial control/utility RPC can fail too. Never consume its
-                # unread rank responses as the next command after any failure.
-                poison(error)
-                raise
-
-        polling = getattr(self, "_sawtooth_enabled", False)
-        future = FutureWrapper(
-            self.futures_queue,
-            get_response=lambda: get_response()[1],
-            aggregate=aggregate,
-            poll_response=(lambda: get_response(True)) if polling else None,
-            poll_check=check_poll if polling else None,
-        )
-
-        return future if non_block else future.result()
+                elif command.is_last_round:
+                    valid = response is None
+                else:
+                    valid = (
+                        isinstance(response, SawtoothRoundSubmitted)
+                        and response.execution == command
+                    )
+                if not valid:
+                    raise RuntimeError(
+                        f"Invalid sawtooth submission from rank {rank} "
+                        f"for command {command.command_seq}"
+                    )
+        # PP2/TP4 replies on rank 4, not rank 7. All other replies were checked.
+        rank = self.output_rank if unique_reply_rank is None else unique_reply_rank
+        return responses[rank]
 
     @staticmethod
     def _ensure_worker_termination(worker_procs: list[BaseProcess]):
@@ -1329,21 +1279,13 @@ class WorkerProc:
         context = None
         if isinstance(output, TracedOutput):
             context, output = output.context, output.output
-        with (
-            trace.span("worker.enqueue_output", context)
-            if context is not None
-            else nullcontext()
-        ):
+        with trace.optional_span("worker.enqueue_output", context):
             self._enqueue_output(output, trace, context)
 
     def _enqueue_output(self, output, trace, context):
         if isinstance(output, AsyncModelRunnerOutput):
             try:
-                with (
-                    trace.span("worker.get_output", context)
-                    if context is not None
-                    else nullcontext()
-                ):
+                with trace.optional_span("worker.get_output", context):
                     output = output.get_output()
             except Exception as e:
                 logger.exception("Error getting async model runner output")
@@ -1366,11 +1308,7 @@ class WorkerProc:
         else:
             result = (WorkerProc.ResponseStatus.SUCCESS, output)
         if (response_mq := self.worker_response_mq) is not None:
-            with (
-                trace.span("worker.response_enqueue", context)
-                if context is not None
-                else nullcontext()
-            ):
+            with trace.optional_span("worker.response_enqueue", context):
                 response_mq.enqueue(result)
 
     def handle_output(self, output: Any, trace_context=None):
@@ -1387,11 +1325,7 @@ class WorkerProc:
             output = TracedOutput(output, context)
         else:
             context = None
-        with (
-            trace.span("worker.handle_output", context)
-            if context is not None
-            else nullcontext()
-        ):
+        with trace.optional_span("worker.handle_output", context):
             if getattr(self, "use_async_output", self.use_async_scheduling):
                 self.async_output_queue.put(output)
             else:
@@ -1448,11 +1382,7 @@ class WorkerProc:
 
             watchdog = get_watch_dog()
             watchdog.feed()
-            with (
-                trace.span("worker.rpc", trace_context)
-                if trace_context is not None
-                else nullcontext()
-            ):
+            with trace.optional_span("worker.rpc", trace_context):
                 output = func(*args, **kwargs)
             # Feed again: the RPC itself may run close to the watchdog
             # timeout, so the pre-call feed can go stale while the result
